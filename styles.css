@@ -1090,7 +1090,7 @@ code { font-family: var(--font-mono); font-size: 0.9em; color: var(--accent); }
   touch-action: none;
 }
 .sketch-canvas-container canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: crosshair; }
-#sketchPreviewCanvas { pointer-events: none; }
+#sketchBaseCanvas, #sketchPreviewCanvas { pointer-events: none; }
 .guides-overlay { position: absolute; inset: 0; pointer-events: none; }
 .guides-overlay .guide-v { position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(229, 169, 59, 0.45); }
 .guides-overlay .v1 { left: 33.333%; }

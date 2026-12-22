@@ -189,12 +189,14 @@
     // Sketch Modal
     sketchModal: document.getElementById('sketchModal'),
     sketchModalTitle: document.getElementById('sketchModalTitle'),
+    sketchBaseCanvas: document.getElementById('sketchBaseCanvas'),
     sketchCanvas: document.getElementById('sketchCanvas'),
     sketchPreviewCanvas: document.getElementById('sketchPreviewCanvas'),
     guidesOverlay: document.getElementById('guidesOverlay'),
     brushSize: document.getElementById('brushSize'),
     brushSizeVal: document.getElementById('brushSizeVal'),
     paperToneSelect: document.getElementById('paperToneSelect'),
+    sketchImageOpacitySelect: document.getElementById('sketchImageOpacitySelect'),
     btnToggleGuides: document.getElementById('btnToggleGuides'),
     btnUploadFrameImg: document.getElementById('btnUploadFrameImg'),
     frameImgInput: document.getElementById('frameImgInput'),
@@ -242,6 +244,7 @@
     toast: document.getElementById('toast')
   };
 
+  const bCtx = el.sketchBaseCanvas.getContext('2d');
   const ctx = el.sketchCanvas.getContext('2d');
   const pCtx = el.sketchPreviewCanvas.getContext('2d');
 
@@ -550,15 +553,30 @@
   }
 
   function saveState() {
+    syncSelectionOrder();
+    const cleanShots = state.shots.map(({ isGenerating, isExplaining, ...rest }) => rest);
+    const toSave = { ...state, shots: cleanShots };
     try {
-      syncSelectionOrder();
-      const toSave = {
-        ...state,
-        shots: state.shots.map(({ isGenerating, isExplaining, ...rest }) => rest)
-      };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
     } catch (e) {
-      console.warn('localStorage quota warning:', e);
+      console.warn('localStorage quota warning, saving compact state:', e);
+      // Strip heavy inline data:image/ blobs from localStorage while keeping /generated/ URLs and all edits intact
+      try {
+        const compact = {
+          ...toSave,
+          characters: (toSave.characters || []).map(c => ({
+            ...c,
+            imageData: (c.imageData && c.imageData.startsWith('data:image/') && c.imageData.length > 60000) ? '' : c.imageData
+          })),
+          shots: cleanShots.map(s => ({
+            ...s,
+            imageData: (s.imageData && s.imageData.startsWith('data:image/')) ? '' : s.imageData
+          }))
+        };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(compact));
+      } catch (e2) {
+        console.warn('localStorage compact save also failed:', e2);
+      }
     }
   }
 
@@ -1098,6 +1116,11 @@
     if (shot.promptOverride === null || shot.promptOverride === undefined) {
       const promptArea = card.querySelector('.prompt-textarea[data-field="prompt"]');
       if (promptArea) promptArea.value = composeAutoPrompt(shot);
+      const badge = card.querySelector('.prompt-mode-badge');
+      if (badge) {
+        badge.textContent = 'Auto';
+        badge.classList.remove('custom');
+      }
     }
     if (shot.explainPromptOverride === null || shot.explainPromptOverride === undefined) {
       const explainArea = card.querySelector('.prompt-textarea[data-field="explainPrompt"]');
@@ -1130,6 +1153,11 @@
           shot.explainPromptOverride = e.target.value;
         } else {
           shot[field] = e.target.value;
+          // Any edit to frame visual fields (action, size, angle, movement, lens)
+          // must override a stale expanded/previous promptOverride so regeneration reflects the change.
+          if (['size', 'angle', 'movement', 'lens', 'action'].includes(field) && shot.promptOverride !== null && shot.promptOverride !== undefined) {
+            shot.promptOverride = null;
+          }
           refreshPromptTextareaInCard(card, shot);
         }
         saveState();
@@ -1176,6 +1204,10 @@
           shot.characterIds = shot.characterIds.filter(id => id !== charId);
         } else {
           shot.characterIds.push(charId);
+        }
+        // Re-sync auto prompt so newly tagged/untagged characters are reflected in generation
+        if (shot.promptOverride !== null && shot.promptOverride !== undefined) {
+          shot.promptOverride = null;
         }
         saveState();
         renderGrid();
@@ -1396,11 +1428,17 @@
     const shot = state.shots[idx];
     if (!shot || shot.isGenerating) return false;
 
-    const prompt = getEffectivePrompt(shot).trim();
-    if (!prompt) {
+    const basePrompt = getEffectivePrompt(shot).trim();
+    if (!basePrompt) {
       showToast('Add a description or prompt before generating');
       return false;
     }
+
+    const isRetryIteration = Boolean(shot.imageData) && shot.lastGeneratedPrompt === basePrompt;
+    const nextIter = isRetryIteration ? (Number(shot.genIteration) || 1) + 1 : 1;
+    const prompt = isRetryIteration
+      ? `${basePrompt}\nVariation take #${nextIter}: produce a distinctly fresh visual composition, camera framing, and subject staging different from prior takes.`
+      : basePrompt;
 
     const refChars = getFrameCharacters(shot).filter(c => !!c.imageData);
     const referenceImages = refChars.map(c => ({ name: c.name, dataUrl: c.imageData }));
@@ -1429,7 +1467,10 @@
         throw new Error(data.error || 'Image generation failed');
       }
 
-      shot.imageData = data.imageUrl || data.dataUrl;
+      const freshUrl = data.imageUrl ? `${data.imageUrl}?v=${Date.now()}` : data.dataUrl;
+      shot.imageData = freshUrl;
+      shot.lastGeneratedPrompt = basePrompt;
+      shot.genIteration = nextIter;
       shot.isGenerating = false;
       saveState();
       renderGrid();
@@ -2031,8 +2072,9 @@
 
     if (stampType === 'horizon') {
       const hy = h * 0.54;
-      targetCtx.lineWidth = 2;
-      targetCtx.strokeStyle = 'rgba(29, 34, 43, 0.45)';
+      targetCtx.lineWidth = 2.5;
+      targetCtx.strokeStyle = stroke;
+      targetCtx.globalAlpha = 0.78;
       targetCtx.beginPath();
       targetCtx.moveTo(0, hy);
       targetCtx.lineTo(w, hy);
@@ -2089,14 +2131,37 @@
     targetCtx.restore();
   }
 
+  let sketchBaseImg = null;
+  let sketchImageOpacity = 1;
+
   function resizeSketchCanvasForAspect() {
     const ratio = parseFloat(state.aspectRatio) || 1.7778;
     const baseW = 960;
     const baseH = Math.round(baseW / ratio);
+    el.sketchBaseCanvas.width = baseW;
+    el.sketchBaseCanvas.height = baseH;
     el.sketchCanvas.width = baseW;
     el.sketchCanvas.height = baseH;
     el.sketchPreviewCanvas.width = baseW;
     el.sketchPreviewCanvas.height = baseH;
+  }
+
+  function renderSketchBaseLayer() {
+    const cw = el.sketchBaseCanvas.width;
+    const ch = el.sketchBaseCanvas.height;
+    bCtx.save();
+    bCtx.globalAlpha = 1;
+    bCtx.fillStyle = sketchPaper;
+    bCtx.fillRect(0, 0, cw, ch);
+
+    if (sketchBaseImg && sketchImageOpacity > 0) {
+      bCtx.globalAlpha = sketchImageOpacity;
+      const scale = Math.max(cw / sketchBaseImg.width, ch / sketchBaseImg.height);
+      const dw = sketchBaseImg.width * scale;
+      const dh = sketchBaseImg.height * scale;
+      bCtx.drawImage(sketchBaseImg, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
+    }
+    bCtx.restore();
   }
 
   function pushHistory() {
@@ -2114,11 +2179,8 @@
     img.src = dataUrl;
   }
 
-  function fillPaperBackground(color) {
-    ctx.save();
-    ctx.fillStyle = color;
-    ctx.fillRect(0, 0, el.sketchCanvas.width, el.sketchCanvas.height);
-    ctx.restore();
+  function clearOverlayCanvas() {
+    ctx.clearRect(0, 0, el.sketchCanvas.width, el.sketchCanvas.height);
   }
 
   function openSketchModal(shotId) {
@@ -2129,20 +2191,31 @@
     el.sketchModalTitle.textContent = `Frame Sketcher — FRAME ${formatShotNum(idx)}`;
 
     resizeSketchCanvasForAspect();
-    fillPaperBackground(sketchPaper);
+    sketchBaseImg = null;
+    sketchImageOpacity = 1;
+    if (el.sketchImageOpacitySelect) {
+      el.sketchImageOpacitySelect.value = '1';
+      el.sketchImageOpacitySelect.disabled = !shot.imageData;
+    }
+    clearOverlayCanvas();
+    renderSketchBaseLayer();
     undoStack = [];
     redoStack = [];
+    pushHistory();
 
     if (shot.imageData) {
       const img = new Image();
       img.crossOrigin = 'anonymous';
       img.onload = () => {
-        ctx.drawImage(img, 0, 0, el.sketchCanvas.width, el.sketchCanvas.height);
-        pushHistory();
+        sketchBaseImg = img;
+        if (el.sketchImageOpacitySelect) el.sketchImageOpacitySelect.disabled = false;
+        renderSketchBaseLayer();
+      };
+      img.onerror = () => {
+        sketchBaseImg = null;
+        renderSketchBaseLayer();
       };
       img.src = shot.imageData;
-    } else {
-      pushHistory();
     }
     el.sketchModal.classList.remove('hidden');
   }
@@ -2150,6 +2223,7 @@
   function closeSketchModal() {
     el.sketchModal.classList.add('hidden');
     sketchShotId = null;
+    sketchBaseImg = null;
   }
 
   function getCanvasCoords(e) {
@@ -2211,7 +2285,14 @@
       ctx.moveTo(x, y);
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
-      ctx.strokeStyle = sketchTool === 'eraser' ? sketchPaper : sketchColor;
+      if (sketchTool === 'eraser') {
+        // Erase only the transparent annotation/blocking layer — never the underlying frame image
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.strokeStyle = 'rgba(0,0,0,1)';
+      } else {
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.strokeStyle = sketchColor;
+      }
       ctx.lineWidth = sketchTool === 'pen' ? sketchSize : sketchSize * 3.2;
       ctx.globalAlpha = sketchTool === 'marker' ? 0.28 : 1;
       ctx.lineTo(x + 0.1, y + 0.1);
@@ -2279,9 +2360,16 @@
 
   el.paperToneSelect.addEventListener('change', () => {
     sketchPaper = el.paperToneSelect.value;
-    fillPaperBackground(sketchPaper);
-    pushHistory();
+    renderSketchBaseLayer();
   });
+
+  if (el.sketchImageOpacitySelect) {
+    el.sketchImageOpacitySelect.addEventListener('change', () => {
+      sketchImageOpacity = parseFloat(el.sketchImageOpacitySelect.value);
+      if (Number.isNaN(sketchImageOpacity)) sketchImageOpacity = 1;
+      renderSketchBaseLayer();
+    });
+  }
 
   el.btnToggleGuides.addEventListener('click', () => {
     el.btnToggleGuides.classList.toggle('active');
@@ -2302,14 +2390,28 @@
   });
 
   el.btnClearCanvas.addEventListener('click', () => {
-    fillPaperBackground(sketchPaper);
+    clearOverlayCanvas();
     pushHistory();
+    showToast(sketchBaseImg ? 'Cleared blocking overlay (frame image kept)' : 'Canvas cleared');
   });
 
   document.querySelectorAll('.stamp-btn').forEach(btn => {
     btn.addEventListener('click', () => {
-      const stroke = sketchPaper === '#1c2028' ? '#eef2f6' : '#1d222b';
+      const hasVisibleImg = Boolean(sketchBaseImg && sketchImageOpacity > 0);
+      const stroke = hasVisibleImg
+        ? '#f5b942'
+        : (sketchPaper === '#1c2028' ? '#eef2f6' : '#1d222b');
+
+      ctx.save();
+      if (hasVisibleImg) {
+        // High-contrast drop shadow so blocking stamps pop clearly on top of any bright or dark frame image
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
+        ctx.shadowBlur = 6;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 1;
+      }
       drawStampOnContext(ctx, el.sketchCanvas.width, el.sketchCanvas.height, btn.dataset.stamp, stroke);
+      ctx.restore();
       pushHistory();
     });
   });
@@ -2321,14 +2423,14 @@
     const dataUrl = await resizeImageDataUrl(file, 1024);
     const img = new Image();
     img.onload = () => {
-      const cw = el.sketchCanvas.width;
-      const ch = el.sketchCanvas.height;
-      const scale = Math.max(cw / img.width, ch / img.height);
-      const dw = img.width * scale;
-      const dh = img.height * scale;
-      ctx.drawImage(img, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
-      pushHistory();
-      showToast('Reference image placed on canvas');
+      sketchBaseImg = img;
+      sketchImageOpacity = 1;
+      if (el.sketchImageOpacitySelect) {
+        el.sketchImageOpacitySelect.value = '1';
+        el.sketchImageOpacitySelect.disabled = false;
+      }
+      renderSketchBaseLayer();
+      showToast('Image placed on base layer — add blocking stamps on top!');
     };
     img.src = dataUrl;
     e.target.value = '';
@@ -2338,7 +2440,13 @@
   el.btnSaveSketch.addEventListener('click', () => {
     const shot = state.shots.find(s => s.id === sketchShotId);
     if (shot) {
-      shot.imageData = el.sketchCanvas.toDataURL('image/jpeg', 0.88);
+      const out = document.createElement('canvas');
+      out.width = el.sketchCanvas.width;
+      out.height = el.sketchCanvas.height;
+      const oCtx = out.getContext('2d');
+      oCtx.drawImage(el.sketchBaseCanvas, 0, 0);
+      oCtx.drawImage(el.sketchCanvas, 0, 0);
+      shot.imageData = out.toDataURL('image/jpeg', 0.84);
       saveState();
       renderGrid();
       showToast('Frame saved');
