@@ -462,12 +462,18 @@
             <option value="#ffffff">Pure White</option>
             <option value="#1c2028">Dark Noir</option>
           </select>
+          <select id="sketchImageOpacitySelect" class="control-select compact" title="Frame Image Visibility Under Blocking Stamps">
+            <option value="1">Image: 100%</option>
+            <option value="0.65">Image: Dim 65%</option>
+            <option value="0.3">Image: Ghost 30%</option>
+            <option value="0">Image: Hidden</option>
+          </select>
           <button id="btnToggleGuides" class="btn btn-ghost compact active">3rds Grid</button>
           <button id="btnUploadFrameImg" class="btn btn-ghost compact">Upload Image</button>
           <input id="frameImgInput" type="file" accept="image/*" class="hidden" />
           <button id="btnUndo" class="btn btn-ghost compact">Undo</button>
           <button id="btnRedo" class="btn btn-ghost compact">Redo</button>
-          <button id="btnClearCanvas" class="btn btn-ghost compact danger-text">Clear</button>
+          <button id="btnClearCanvas" class="btn btn-ghost compact danger-text" title="Clear blocking stamps and drawings while keeping the frame image">Clear Overlay</button>
         </div>
       </div>
 
@@ -484,6 +490,7 @@
         </div>
 
         <div id="sketchCanvasContainer" class="sketch-canvas-container">
+          <canvas id="sketchBaseCanvas" width="960" height="540"></canvas>
           <canvas id="sketchCanvas" width="960" height="540"></canvas>
           <canvas id="sketchPreviewCanvas" width="960" height="540"></canvas>
           <div id="guidesOverlay" class="guides-overlay">
