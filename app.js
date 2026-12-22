@@ -1,0 +1,2314 @@
+/* ==========================================================================
+   FrameCraft — AI Movie Scene Storyboard Studio (app.js)
+   Features:
+     - Selectable frames + batch & single AI image generation via gemini-api CLI
+     - Character Cast with visual descriptions & reference images (-i)
+     - Vague scene input expansion via gemini-api generate
+     - Live editable "Prompt Sent to Gemini" review box under every frame
+     - Interactive frame sketcher / annotator + Animatic player
+     - Frame-by-frame (1/page) & Sheet PDF export
+   ========================================================================== */
+
+(() => {
+  'use strict';
+
+  const STORAGE_KEY = 'framecraft_storyboard_v2';
+  const API_KEY_STORAGE = 'framecraft_gemini_api_key';
+  const MODEL_STORAGE = 'framecraft_gemini_image_model';
+  const TEXT_MODEL_STORAGE = 'framecraft_gemini_text_model';
+
+  const EXPLAIN_LANG_LABELS = {
+    english: 'English',
+    tinglish: 'Tinglish',
+    telugu: 'తెలుగు (Telugu)'
+  };
+
+  const SHOT_SIZES = ['EWS', 'WS', 'MLS', 'MS', 'MCU', 'CU', 'ECU', 'OTS', 'POV', 'INSERT'];
+  const ANGLES = ['Eye Level', 'Low Angle', 'High Angle', 'Dutch Tilt', "Bird's Eye", "Worm's Eye"];
+  const MOVEMENTS = ['Static', 'Pan', 'Tilt', 'Dolly In', 'Dolly Out', 'Tracking', 'Steadicam', 'Crane', 'Handheld', 'Whip Pan'];
+  const LENSES = ['18mm', '24mm', '35mm', '50mm', '85mm', '135mm', 'Anamorphic'];
+
+  const SHOT_SIZE_FULL = {
+    EWS: 'Extreme Wide Shot',
+    WS: 'Wide Shot',
+    MLS: 'Medium Long Shot',
+    MS: 'Medium Shot',
+    MCU: 'Medium Close-Up',
+    CU: 'Close-Up',
+    ECU: 'Extreme Close-Up',
+    OTS: 'Over-the-Shoulder Shot',
+    POV: 'Point-of-View Shot',
+    INSERT: 'Insert Close-Up Detail Shot'
+  };
+
+  const ASPECT_LABELS = {
+    '2.39': '2.39:1 Scope',
+    '1.85': '1.85:1 Flat',
+    '1.7778': '16:9 Widescreen',
+    '1.3333': '4:3 Academy',
+    '0.5625': '9:16 Vertical'
+  };
+
+  // =========================================================================
+  // Application State
+  // =========================================================================
+  let state = {
+    projectTitle: 'MIDNIGHT RAIN',
+    sceneSlug: 'INT. NEON DINER - NIGHT',
+    sceneNumber: '14',
+    director: 'A. Kurosawa',
+    visualStyle: 'Cinematic 35mm movie film still, dramatic lighting, shallow depth of field, rich film grain',
+    explainLanguage: 'english',
+    aspectRatio: '1.7778',
+    gridCols: 3,
+    characters: [],
+    selectionOrder: [],
+    shots: []
+  };
+
+  let cliStatus = { cliAvailable: false, authenticated: false, authSource: 'none' };
+  let dragSourceId = null;
+  let editingCharId = null;
+  let editingCharTempImg = '';
+  let isBatchGenerating = false;
+
+  // Sketcher State
+  let sketchShotId = null;
+  let sketchTool = 'pen';
+  let sketchColor = '#14161a';
+  let sketchSize = 4;
+  let sketchPaper = '#f6f3eb';
+  let isDrawing = false;
+  let startX = 0;
+  let startY = 0;
+  let undoStack = [];
+  let redoStack = [];
+  const MAX_HISTORY = 30;
+
+  // Animatic State
+  let animPlaying = false;
+  let animIndex = 0;
+  let animElapsedInShot = 0;
+  let animRafId = null;
+  let animLastTs = 0;
+
+  // =========================================================================
+  // DOM References
+  // =========================================================================
+  const el = {
+    projectTitle: document.getElementById('projectTitle'),
+    sceneSlug: document.getElementById('sceneSlug'),
+    sceneNumber: document.getElementById('sceneNumber'),
+    directorName: document.getElementById('directorName'),
+    visualStyleSelect: document.getElementById('visualStyleSelect'),
+    explainLangSelect: document.getElementById('explainLangSelect'),
+    aspectRatioSelect: document.getElementById('aspectRatioSelect'),
+    shotCountBadge: document.getElementById('shotCountBadge'),
+    totalDurationBadge: document.getElementById('totalDurationBadge'),
+    storyboardGrid: document.getElementById('storyboardGrid'),
+    pdfExportRoot: document.getElementById('pdfExportRoot'),
+    segBtns: document.querySelectorAll('.seg-btn'),
+
+    // Cast & Selection Bar
+    castCountBadge: document.getElementById('castCountBadge'),
+    characterList: document.getElementById('characterList'),
+    btnAddCharacter: document.getElementById('btnAddCharacter'),
+    btnSelectAll: document.getElementById('btnSelectAll'),
+    btnDeselectAll: document.getElementById('btnDeselectAll'),
+    selectionCountText: document.getElementById('selectionCountText'),
+    batchProgressText: document.getElementById('batchProgressText'),
+    btnCopySelectedPrompts: document.getElementById('btnCopySelectedPrompts'),
+    btnExplainSelected: document.getElementById('btnExplainSelected'),
+    btnGenerateSelected: document.getElementById('btnGenerateSelected'),
+    btnGenerateSelectedLabel: document.getElementById('btnGenerateSelectedLabel'),
+
+    // Topbar Buttons
+    btnAddShotTop: document.getElementById('btnAddShotTop'),
+    btnAddShotBottom: document.getElementById('btnAddShotBottom'),
+    btnExpandScene: document.getElementById('btnExpandScene'),
+    btnPlayAnimatic: document.getElementById('btnPlayAnimatic'),
+    btnExportPdfModal: document.getElementById('btnExportPdfModal'),
+    btnApiSettings: document.getElementById('btnApiSettings'),
+    apiStatusDot: document.getElementById('apiStatusDot'),
+    btnExportMenu: document.getElementById('btnExportMenu'),
+    exportDropdown: document.getElementById('exportDropdown'),
+    btnExportJson: document.getElementById('btnExportJson'),
+    btnImportJson: document.getElementById('btnImportJson'),
+    btnClearBoard: document.getElementById('btnClearBoard'),
+    jsonFileInput: document.getElementById('jsonFileInput'),
+
+    // Expand Modal
+    expandModal: document.getElementById('expandModal'),
+    vagueSceneInput: document.getElementById('vagueSceneInput'),
+    expandFrameCount: document.getElementById('expandFrameCount'),
+    expandReplaceMode: document.getElementById('expandReplaceMode'),
+    expandCastPreview: document.getElementById('expandCastPreview'),
+    expandBtnLabel: document.getElementById('expandBtnLabel'),
+    btnCloseExpandModal: document.getElementById('btnCloseExpandModal'),
+    btnCancelExpand: document.getElementById('btnCancelExpand'),
+    btnRunExpandQuick: document.getElementById('btnRunExpandQuick'),
+    btnRunExpandGemini: document.getElementById('btnRunExpandGemini'),
+
+    // Character Modal
+    characterModal: document.getElementById('characterModal'),
+    characterModalTitle: document.getElementById('characterModalTitle'),
+    charRefPreview: document.getElementById('charRefPreview'),
+    btnUploadCharImg: document.getElementById('btnUploadCharImg'),
+    btnGenCharImg: document.getElementById('btnGenCharImg'),
+    btnClearCharImg: document.getElementById('btnClearCharImg'),
+    charImgInput: document.getElementById('charImgInput'),
+    charNameInput: document.getElementById('charNameInput'),
+    charDescInput: document.getElementById('charDescInput'),
+    btnDeleteChar: document.getElementById('btnDeleteChar'),
+    btnCloseCharModal: document.getElementById('btnCloseCharModal'),
+    btnCancelChar: document.getElementById('btnCancelChar'),
+    btnSaveChar: document.getElementById('btnSaveChar'),
+
+    // API Modal
+    apiModal: document.getElementById('apiModal'),
+    cliStatusBox: document.getElementById('cliStatusBox'),
+    geminiApiKeyInput: document.getElementById('geminiApiKeyInput'),
+    geminiImageModelSelect: document.getElementById('geminiImageModelSelect'),
+    geminiTextModelSelect: document.getElementById('geminiTextModelSelect'),
+    btnCloseApiModal: document.getElementById('btnCloseApiModal'),
+    btnCancelApi: document.getElementById('btnCancelApi'),
+    btnSaveApi: document.getElementById('btnSaveApi'),
+
+    // PDF Modal
+    pdfModal: document.getElementById('pdfModal'),
+    pdfScopeSelect: document.getElementById('pdfScopeSelect'),
+    pdfLayoutSelect: document.getElementById('pdfLayoutSelect'),
+    chkPdfIncludeDetails: document.getElementById('chkPdfIncludeDetails'),
+    chkPdfIncludeExplanation: document.getElementById('chkPdfIncludeExplanation'),
+    chkPdfIncludeDialogue: document.getElementById('chkPdfIncludeDialogue'),
+    chkPdfIncludePrompt: document.getElementById('chkPdfIncludePrompt'),
+    btnClosePdfModal: document.getElementById('btnClosePdfModal'),
+    btnCancelPdf: document.getElementById('btnCancelPdf'),
+    btnConfirmPdfExport: document.getElementById('btnConfirmPdfExport'),
+
+    // Sketch Modal
+    sketchModal: document.getElementById('sketchModal'),
+    sketchModalTitle: document.getElementById('sketchModalTitle'),
+    sketchCanvas: document.getElementById('sketchCanvas'),
+    sketchPreviewCanvas: document.getElementById('sketchPreviewCanvas'),
+    guidesOverlay: document.getElementById('guidesOverlay'),
+    brushSize: document.getElementById('brushSize'),
+    brushSizeVal: document.getElementById('brushSizeVal'),
+    paperToneSelect: document.getElementById('paperToneSelect'),
+    btnToggleGuides: document.getElementById('btnToggleGuides'),
+    btnUploadFrameImg: document.getElementById('btnUploadFrameImg'),
+    frameImgInput: document.getElementById('frameImgInput'),
+    btnUndo: document.getElementById('btnUndo'),
+    btnRedo: document.getElementById('btnRedo'),
+    btnClearCanvas: document.getElementById('btnClearCanvas'),
+    btnCancelSketch: document.getElementById('btnCancelSketch'),
+    btnSaveSketch: document.getElementById('btnSaveSketch'),
+
+    // Animatic Modal
+    animaticModal: document.getElementById('animaticModal'),
+    animaticTitle: document.getElementById('animaticTitle'),
+    animaticSub: document.getElementById('animaticSub'),
+    animaticImage: document.getElementById('animaticImage'),
+    animaticShotTag: document.getElementById('animaticShotTag'),
+    animaticCameraTag: document.getElementById('animaticCameraTag'),
+    animaticTimecode: document.getElementById('animaticTimecode'),
+    animaticSubtitleBox: document.getElementById('animaticSubtitleBox'),
+    animaticProgressBar: document.getElementById('animaticProgressBar'),
+    animaticActionText: document.getElementById('animaticActionText'),
+    btnCloseAnimatic: document.getElementById('btnCloseAnimatic'),
+    btnAnimPrev: document.getElementById('btnAnimPrev'),
+    btnAnimPlayPause: document.getElementById('btnAnimPlayPause'),
+    btnAnimNext: document.getElementById('btnAnimNext'),
+
+    toast: document.getElementById('toast')
+  };
+
+  const ctx = el.sketchCanvas.getContext('2d');
+  const pCtx = el.sketchPreviewCanvas.getContext('2d');
+
+  // =========================================================================
+  // Utilities & Persistence
+  // =========================================================================
+  function uid(prefix = 'id') {
+    return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  }
+
+  function formatShotNum(idx) {
+    return String(idx + 1).padStart(2, '0');
+  }
+
+  function formatDuration(totalSeconds) {
+    const secs = Math.max(0, Math.round(totalSeconds));
+    return `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`;
+  }
+
+  function formatTimecode(seconds) {
+    const m = Math.floor(seconds / 60);
+    const s = Math.floor(seconds % 60);
+    const tenths = Math.floor((seconds % 1) * 10);
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${tenths}`;
+  }
+
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  let toastTimer = null;
+  function showToast(msg, duration = 2800) {
+    el.toast.textContent = msg;
+    el.toast.classList.remove('hidden');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.toast.classList.add('hidden'), duration);
+  }
+
+  function getApiKey() {
+    return localStorage.getItem(API_KEY_STORAGE) || '';
+  }
+
+  function getImageModel() {
+    return localStorage.getItem(MODEL_STORAGE) || 'gemini-nano-banana-3';
+  }
+
+  function getTextModel() {
+    return localStorage.getItem(TEXT_MODEL_STORAGE) || 'gemini-4-hydrogen';
+  }
+
+  function apiHeaders() {
+    const headers = { 'Content-Type': 'application/json' };
+    const key = getApiKey();
+    if (key) headers['X-Gemini-Api-Key'] = key;
+    return headers;
+  }
+
+  function syncSelectionOrder() {
+    const validIds = new Set(state.shots.map(s => s.id));
+    state.selectionOrder = (state.selectionOrder || []).filter(id => validIds.has(id));
+    // Ensure any shot marked selected is in selectionOrder
+    state.shots.forEach(s => {
+      if (s.selected && !state.selectionOrder.includes(s.id)) {
+        state.selectionOrder.push(s.id);
+      } else if (!s.selected && state.selectionOrder.includes(s.id)) {
+        state.selectionOrder = state.selectionOrder.filter(id => id !== s.id);
+      }
+    });
+  }
+
+  function getSelectionRank(shotId) {
+    const idx = (state.selectionOrder || []).indexOf(shotId);
+    return idx === -1 ? null : idx + 1;
+  }
+
+  function getSelectedShotsInOrder() {
+    syncSelectionOrder();
+    const byId = new Map(state.shots.map(s => [s.id, s]));
+    return state.selectionOrder.map(id => byId.get(id)).filter(Boolean);
+  }
+
+  function saveState() {
+    try {
+      syncSelectionOrder();
+      const toSave = {
+        ...state,
+        shots: state.shots.map(({ isGenerating, isExplaining, ...rest }) => rest)
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
+    } catch (e) {
+      console.warn('localStorage quota warning:', e);
+    }
+  }
+
+  function loadState() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.shots)) {
+          state = {
+            ...state,
+            ...parsed,
+            explainLanguage: parsed.explainLanguage || 'english',
+            characters: Array.isArray(parsed.characters) ? parsed.characters : [],
+            selectionOrder: Array.isArray(parsed.selectionOrder) ? parsed.selectionOrder : [],
+            shots: parsed.shots.map(s => ({
+              selected: true,
+              characterIds: [],
+              promptOverride: null,
+              explanation: '',
+              explainPromptOverride: null,
+              ...s,
+              isGenerating: false,
+              isExplaining: false
+            }))
+          };
+          syncSelectionOrder();
+          return true;
+        }
+      }
+    } catch (e) {
+      console.warn('Could not load saved state:', e);
+    }
+    return false;
+  }
+
+  // Resize uploaded images so localStorage & API payloads stay snappy
+  function resizeImageDataUrl(file, maxDim = 768) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = reject;
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = reject;
+        img.onload = () => {
+          const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+          const c = document.createElement('canvas');
+          c.width = Math.round(img.width * scale);
+          c.height = Math.round(img.height * scale);
+          c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+          resolve(c.toDataURL('image/jpeg', 0.86));
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // =========================================================================
+  // Prompt Composer (Builds exact prompt sent to gemini-api image)
+  // =========================================================================
+  function getFrameCharacters(shot) {
+    const ids = shot.characterIds || [];
+    return state.characters.filter(c => ids.includes(c.id));
+  }
+
+  function getAspectRatioShort(ratioStr) {
+    switch (String(ratioStr)) {
+      case '2.39': return '21:9 (2.39:1 anamorphic widescreen)';
+      case '1.85': return '1.85:1 theatrical widescreen';
+      case '1.7778': return '16:9 widescreen';
+      case '1.3333': return '4:3 classic academy';
+      case '0.5625': return '9:16 vertical';
+      default: return '16:9 widescreen';
+    }
+  }
+
+  function composeAutoPrompt(shot) {
+    const parts = [];
+    const sizeLabel = SHOT_SIZE_FULL[shot.size] || shot.size;
+    parts.push(`Generate a ${getAspectRatioShort(state.aspectRatio)} movie storyboard frame.`);
+    parts.push(`Camera: ${sizeLabel} (${shot.size}), ${shot.angle}, ${shot.lens} lens${shot.movement !== 'Static' ? `, ${shot.movement} movement feel` : ''}.`);
+    if (state.sceneSlug) {
+      parts.push(`Scene setting: ${state.sceneSlug}.`);
+    }
+    if (shot.action && shot.action.trim()) {
+      parts.push(`Action & composition: ${shot.action.trim()}`);
+    }
+
+    const chars = getFrameCharacters(shot);
+    if (chars.length > 0) {
+      const charDescriptions = chars.map(c => {
+        const desc = c.description ? ` — ${c.description}` : '';
+        const refHint = c.imageData ? ' [match attached reference image]' : '';
+        return `${c.name}${desc}${refHint}`;
+      }).join('; ');
+      parts.push(`Characters in frame (keep appearance consistent): ${charDescriptions}.`);
+    }
+
+    if (state.visualStyle) {
+      parts.push(`Visual style: ${state.visualStyle}.`);
+    }
+    parts.push('No text overlays, no speech bubbles, no watermarks, cohesive cinematic framing.');
+    return parts.join('\n');
+  }
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+  }
+
+  function getEffectivePrompt(shot) {
+    if (shot.promptOverride !== null && shot.promptOverride !== undefined) {
+      return shot.promptOverride;
+    }
+    return composeAutoPrompt(shot);
+  }
+
+  function composeExplainPrompt(shot, shotIdx) {
+    const lang = state.explainLanguage || 'english';
+    const langInstruction = lang === 'telugu'
+      ? 'Write the explanation in natural, expressive cinematic Telugu using Telugu script (తెలుగు లిపి). Keep camera/film terms easy to understand.'
+      : lang === 'tinglish'
+        ? 'Write the explanation in natural Tinglish (spoken Telugu written in English/Roman script, like a Telugu film director narrating a storyboard shot to their team).'
+        : 'Write the explanation in clear, vivid cinematic English suitable for a director pitching this storyboard frame.';
+
+    const sizeLabel = SHOT_SIZE_FULL[shot.size] || shot.size;
+    const chars = getFrameCharacters(shot);
+    const charLine = chars.length > 0
+      ? `Characters in frame: ${chars.map(c => `${c.name}${c.description ? ` (${c.description})` : ''}`).join('; ')}.`
+      : 'Characters in frame: None specified.';
+
+    const parts = [
+      `Explain Frame ${formatShotNum(shotIdx)} of the movie scene "${state.projectTitle || 'Untitled'}" (${state.sceneSlug || 'Scene'}).`,
+      `Camera & framing: ${sizeLabel} (${shot.size}), ${shot.angle}, ${shot.movement}, ${shot.lens} lens, duration ${shot.duration}s.`,
+      `Visual action: ${shot.action || 'Not specified'}.`,
+      shot.dialogue ? `Dialogue / Audio: ${shot.dialogue}` : '',
+      charLine,
+      langInstruction,
+      'Give a concise 2-4 sentence explanation covering what the audience sees, the camera feel, and the emotional beat of this frame. Return only the explanation text.'
+    ].filter(Boolean);
+
+    return parts.join('\n');
+  }
+
+  function getEffectiveExplainPrompt(shot, shotIdx) {
+    if (shot.explainPromptOverride !== null && shot.explainPromptOverride !== undefined) {
+      return shot.explainPromptOverride;
+    }
+    return composeExplainPrompt(shot, shotIdx);
+  }
+
+  // =========================================================================
+  // Default Demo Scene
+  // =========================================================================
+  function loadDefaultScene() {
+    const mayaId = uid('char');
+    const strangerId = uid('char');
+
+    state.projectTitle = 'MIDNIGHT RAIN';
+    state.sceneSlug = 'INT. NEON DINER - NIGHT';
+    state.sceneNumber = '14';
+    state.director = 'A. Kurosawa';
+    state.characters = [
+      {
+        id: mayaId,
+        name: 'Maya',
+        description: 'Late-20s woman, sharp chin-length black bob haircut, rain-dampened olive trench coat, dark turtleneck, tired hazel eyes, silver ring on left hand',
+        imageData: ''
+      },
+      {
+        id: strangerId,
+        name: 'The Stranger',
+        description: 'Tall 40s man, sharp jawline with light stubble, charcoal wool overcoat with upturned collar, wet slicked-back hair, carrying a weathered leather satchel',
+        imageData: ''
+      }
+    ];
+
+    state.shots = [
+      {
+        id: uid('shot'),
+        selected: true,
+        size: 'WS',
+        angle: 'Eye Level',
+        movement: 'Static',
+        lens: '24mm',
+        duration: 5,
+        action: 'Rain-soaked neon diner at midnight seen through streaking glass; red and cyan reflections shimmer across wet asphalt.',
+        dialogue: '(SFX: Steady rain, low neon buzz)',
+        characterIds: [],
+        promptOverride: null,
+        imageData: ''
+      },
+      {
+        id: uid('shot'),
+        selected: true,
+        size: 'MS',
+        angle: 'Eye Level',
+        movement: 'Dolly In',
+        lens: '35mm',
+        duration: 4,
+        action: 'Maya sits alone in a red vinyl corner booth beside a rain-streaked window, nervously clicking a silver lighter.',
+        dialogue: '(SFX: Metallic click... click...)',
+        characterIds: [mayaId],
+        promptOverride: null,
+        imageData: ''
+      },
+      {
+        id: uid('shot'),
+        selected: true,
+        size: 'INSERT',
+        angle: 'High Angle',
+        movement: 'Static',
+        lens: '85mm',
+        duration: 2.5,
+        action: 'Tight insert on the silver lighter flame illuminating a folded vintage photograph and a black USB drive on the diner table.',
+        dialogue: '',
+        characterIds: [mayaId],
+        promptOverride: null,
+        imageData: ''
+      },
+      {
+        id: uid('shot'),
+        selected: true,
+        size: 'WS',
+        angle: 'Low Angle',
+        movement: 'Static',
+        lens: '24mm',
+        duration: 3.5,
+        action: 'The diner door swings open. The Stranger steps in from the storm, backlit by cold streetlights and blowing rain.',
+        dialogue: '(SFX: Door bell chimes sharply)',
+        characterIds: [strangerId],
+        promptOverride: null,
+        imageData: ''
+      },
+      {
+        id: uid('shot'),
+        selected: true,
+        size: 'CU',
+        angle: 'Eye Level',
+        movement: 'Dolly In',
+        lens: '85mm',
+        duration: 3,
+        action: "Close-up on Maya's eyes widening in tense recognition as warm neon red washes across her face.",
+        dialogue: '',
+        characterIds: [mayaId],
+        promptOverride: null,
+        imageData: ''
+      },
+      {
+        id: uid('shot'),
+        selected: true,
+        size: 'OTS',
+        angle: 'Eye Level',
+        movement: 'Static',
+        lens: '50mm',
+        duration: 4.5,
+        action: 'Over the shoulder of The Stranger sliding into the booth across from Maya, rain dripping from his coat onto the formica table.',
+        dialogue: 'MAYA: "You shouldn\'t have come back here."',
+        characterIds: [mayaId, strangerId],
+        promptOverride: null,
+        imageData: ''
+      }
+    ];
+
+    saveState();
+  }
+
+  // =========================================================================
+  // Server / Gemini CLI Health Check
+  // =========================================================================
+  async function checkCliStatus() {
+    try {
+      const resp = await fetch('/api/status', { headers: apiHeaders() });
+      if (!resp.ok) throw new Error('Server unreachable');
+      cliStatus = await resp.json();
+    } catch (err) {
+      cliStatus = { cliAvailable: false, authenticated: false, authSource: 'offline' };
+    }
+
+    el.apiStatusDot.className = 'status-dot ' + (
+      cliStatus.cliAvailable && cliStatus.authenticated
+        ? 'ok'
+        : (cliStatus.cliAvailable ? 'warn' : 'err')
+    );
+
+    if (cliStatus.cliAvailable && cliStatus.authenticated) {
+      el.cliStatusBox.className = 'cli-status-box ok';
+      el.cliStatusBox.textContent = `✓ gemini-api CLI ready (${cliStatus.cliPath}) • Auth: ${cliStatus.authSource}`;
+    } else if (cliStatus.cliAvailable) {
+      el.cliStatusBox.className = 'cli-status-box warn';
+      el.cliStatusBox.textContent = `⚠ gemini-api CLI found (${cliStatus.cliPath}), but no API key is configured yet. Paste your Gemini API key below.`;
+    } else {
+      el.cliStatusBox.className = 'cli-status-box';
+      el.cliStatusBox.textContent = `✕ Local server not reachable or gemini-api CLI missing. Run: ruby server.rb`;
+    }
+  }
+
+  // =========================================================================
+  // Rendering: Header, Cast Bar, Selection Bar & Storyboard Grid
+  // =========================================================================
+  function syncHeaderInputs() {
+    el.projectTitle.value = state.projectTitle;
+    el.sceneSlug.value = state.sceneSlug;
+    el.sceneNumber.value = state.sceneNumber;
+    el.directorName.value = state.director;
+    el.aspectRatioSelect.value = state.aspectRatio;
+    el.visualStyleSelect.value = state.visualStyle;
+    el.explainLangSelect.value = state.explainLanguage || 'english';
+    document.documentElement.style.setProperty('--aspect-ratio', state.aspectRatio);
+
+    el.storyboardGrid.className = `storyboard-grid cols-${state.gridCols}`;
+    el.segBtns.forEach(btn => {
+      btn.classList.toggle('active', Number(btn.dataset.cols) === state.gridCols);
+    });
+  }
+
+  function updateSummaryBadges() {
+    syncSelectionOrder();
+    const count = state.shots.length;
+    const selectedCount = state.selectionOrder.length;
+    const totalSec = state.shots.reduce((sum, s) => sum + (parseFloat(s.duration) || 0), 0);
+
+    el.shotCountBadge.textContent = `${count} ${count === 1 ? 'frame' : 'frames'}`;
+    el.totalDurationBadge.textContent = formatDuration(totalSec);
+    el.selectionCountText.textContent = `${selectedCount} of ${count} selected (order tracked)`;
+    el.btnGenerateSelectedLabel.textContent = `Generate Images (${selectedCount})`;
+    el.btnGenerateSelected.disabled = selectedCount === 0 || isBatchGenerating;
+    el.btnExplainSelected.disabled = selectedCount === 0 || isBatchGenerating;
+  }
+
+  function renderCharacterBar() {
+    el.castCountBadge.textContent = state.characters.length;
+    el.characterList.innerHTML = '';
+
+    if (state.characters.length === 0) {
+      el.characterList.innerHTML = `<div class="cast-hint" style="padding:4px 0">No characters yet — click "+ Add Character" to define how your characters look and attach reference photos.</div>`;
+      return;
+    }
+
+    state.characters.forEach(char => {
+      const card = document.createElement('div');
+      card.className = 'char-card';
+      card.title = 'Click to edit character appearance or reference photo';
+      const initials = (char.name || '?').slice(0, 2).toUpperCase();
+      card.innerHTML = `
+        <div class="char-thumb">
+          ${char.imageData ? `<img src="${char.imageData}" alt="${escapeHtml(char.name)}" />` : escapeHtml(initials)}
+        </div>
+        <div class="char-info">
+          <div class="char-name-row">
+            <span class="char-name">${escapeHtml(char.name)}</span>
+            ${char.imageData ? '<span class="char-ref-tag">IMG REF</span>' : ''}
+          </div>
+          <div class="char-desc-preview">${escapeHtml(char.description || 'No visual description yet')}</div>
+        </div>
+      `;
+      card.addEventListener('click', () => openCharacterModal(char.id));
+      el.characterList.appendChild(card);
+    });
+  }
+
+  function makeSelectHtml(options, selectedValue, field) {
+    return `<select class="spec-select" data-field="${field}">
+      ${options.map(opt => `<option value="${opt}" ${opt === selectedValue ? 'selected' : ''}>${opt}</option>`).join('')}
+    </select>`;
+  }
+
+  function renderGrid() {
+    el.storyboardGrid.innerHTML = '';
+
+    state.shots.forEach((shot, index) => {
+      const card = document.createElement('article');
+      card.className = `shot-card ${shot.selected ? 'selected' : ''}`;
+      card.dataset.id = shot.id;
+      card.draggable = true;
+
+      const shotNum = formatShotNum(index);
+      const selRank = getSelectionRank(shot.id);
+      const effectivePrompt = getEffectivePrompt(shot);
+      const isCustomPrompt = shot.promptOverride !== null && shot.promptOverride !== undefined;
+      const effectiveExplainPrompt = getEffectiveExplainPrompt(shot, index);
+      const isCustomExplainPrompt = shot.explainPromptOverride !== null && shot.explainPromptOverride !== undefined;
+      const langLabel = EXPLAIN_LANG_LABELS[state.explainLanguage || 'english'] || 'English';
+      const attachedChars = getFrameCharacters(shot);
+      const attachedRefChars = attachedChars.filter(c => !!c.imageData);
+
+      const charPillsHtml = state.characters.length > 0
+        ? state.characters.map(c => {
+            const active = (shot.characterIds || []).includes(c.id);
+            return `<button type="button" class="char-pill-toggle ${active ? 'active' : ''}" data-action="toggle-char" data-char-id="${c.id}" title="${escapeHtml(c.description || c.name)}">
+              <span>${active ? '✓' : '+'} ${escapeHtml(c.name)}</span>
+              ${c.imageData ? '<span title="Has reference image">🖼</span>' : ''}
+            </button>`;
+          }).join('')
+        : `<span class="cast-hint" style="font-size:11px">Add characters above to tag frames</span>`;
+
+      const refChipsHtml = attachedRefChars.length > 0
+        ? `<div class="prompt-refs-strip">
+            ${attachedRefChars.map(c => `<span class="prompt-ref-chip">📎 -i ${escapeHtml(c.name)} ref</span>`).join('')}
+          </div>`
+        : '';
+
+      card.innerHTML = `
+        <div class="shot-card-header">
+          <div class="shot-header-left">
+            <input type="checkbox" class="shot-select-checkbox" data-action="toggle-select" ${shot.selected ? 'checked' : ''} title="Select frame (order of selection is preserved in PDF export)" />
+            ${selRank ? `<span class="selection-order-pill" title="Export order #${selRank}">#${selRank}</span>` : ''}
+            <span class="drag-handle" title="Drag to reorder">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+                <circle cx="9" cy="6" r="1.7"/><circle cx="15" cy="6" r="1.7"/>
+                <circle cx="9" cy="12" r="1.7"/><circle cx="15" cy="12" r="1.7"/>
+                <circle cx="9" cy="18" r="1.7"/><circle cx="15" cy="18" r="1.7"/>
+              </svg>
+            </span>
+            <span class="shot-number-badge">FRAME ${shotNum}</span>
+            <label class="shot-duration-wrap" title="Duration in seconds">
+              <input class="shot-duration-input" type="number" min="0.5" max="120" step="0.5" value="${shot.duration}" data-field="duration" />
+              <span>s</span>
+            </label>
+          </div>
+          <div class="shot-header-actions">
+            <button class="card-action-btn" data-action="duplicate" title="Duplicate frame">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            </button>
+            <button class="card-action-btn" data-action="insert-after" title="Insert new frame after">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+            <button class="card-action-btn delete" data-action="delete" title="Delete frame">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="shot-frame-wrap">
+          ${shot.imageData
+            ? `<img class="shot-frame-img" src="${shot.imageData}" alt="Frame ${shotNum}" />`
+            : `<div class="shot-frame-empty">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+                <span>No Image Yet — Click Generate or Sketch</span>
+              </div>`
+          }
+          ${shot.isGenerating
+            ? `<div class="shot-generating-overlay">
+                <div class="spinner"></div>
+                <span>Generating via gemini-api...</span>
+              </div>`
+            : `<div class="shot-frame-overlay">
+                <button class="frame-pill-btn primary" data-action="generate-frame">✨ Generate</button>
+                <button class="frame-pill-btn" data-action="upload-frame-img" title="Upload an image generated in Gemini or ChatGPT">⬆ Upload</button>
+                <button class="frame-pill-btn" data-action="open-sketch">✎ Sketch</button>
+              </div>`
+          }
+          <input type="file" accept="image/*" class="hidden card-upload-input" />
+        </div>
+
+        <div class="shot-specs-grid">
+          <label class="spec-field"><span>Size</span>${makeSelectHtml(SHOT_SIZES, shot.size, 'size')}</label>
+          <label class="spec-field"><span>Angle</span>${makeSelectHtml(ANGLES, shot.angle, 'angle')}</label>
+          <label class="spec-field"><span>Move</span>${makeSelectHtml(MOVEMENTS, shot.movement, 'movement')}</label>
+          <label class="spec-field"><span>Lens</span>${makeSelectHtml(LENSES, shot.lens, 'lens')}</label>
+        </div>
+
+        <div class="shot-characters-row">
+          <span class="shot-chars-label">Cast:</span>
+          ${charPillsHtml}
+        </div>
+
+        <div class="shot-notes">
+          <div class="note-field">
+            <label>Action / Visual Description</label>
+            <textarea class="note-textarea" data-field="action" placeholder="Describe staging, lighting, and action...">${escapeHtml(shot.action)}</textarea>
+          </div>
+          <div class="note-field">
+            <label>Dialogue / Audio / SFX</label>
+            <textarea class="note-textarea dialogue" data-field="dialogue" placeholder="Dialogue or sound cues...">${escapeHtml(shot.dialogue)}</textarea>
+          </div>
+
+          <div class="prompt-review-box">
+            <div class="prompt-review-header">
+              <div class="prompt-review-title">
+                <span>Image Prompt (Gemini / ChatGPT)</span>
+                <span class="prompt-mode-badge ${isCustomPrompt ? 'custom' : ''}">${isCustomPrompt ? 'Edited' : 'Auto'}</span>
+              </div>
+              <div class="prompt-review-actions">
+                ${isCustomPrompt ? `<button type="button" class="prompt-mini-btn" data-action="reset-prompt" title="Re-sync prompt from frame specs and characters">Reset</button>` : ''}
+                <button type="button" class="prompt-mini-btn" data-action="copy-prompt" title="Copy prompt to paste into Gemini or ChatGPT">📋 Copy</button>
+                <button type="button" class="prompt-mini-btn gen" data-action="generate-frame" ${shot.isGenerating ? 'disabled' : ''}>✨ Generate</button>
+              </div>
+            </div>
+            ${refChipsHtml}
+            <textarea class="prompt-textarea" data-field="prompt" placeholder="Ready-to-paste image generation prompt for Gemini CLI, Gemini web, or ChatGPT...">${escapeHtml(effectivePrompt)}</textarea>
+          </div>
+
+          <div class="explain-box">
+            <div class="prompt-review-header">
+              <div class="explain-title">
+                <span>Frame Explanation</span>
+                <span class="lang-pill">${escapeHtml(langLabel)}</span>
+              </div>
+              <div class="prompt-review-actions">
+                <button type="button" class="prompt-mini-btn" data-action="copy-explain-prompt" title="Copy explanation prompt to paste into Gemini or ChatGPT">📋 Copy Prompt</button>
+                <button type="button" class="prompt-mini-btn explain" data-action="explain-frame" ${shot.isExplaining ? 'disabled' : ''}>${shot.isExplaining ? 'Explaining...' : '✨ Explain'}</button>
+              </div>
+            </div>
+            <textarea class="explain-output-textarea" data-field="explanation" placeholder="Click '✨ Explain' to generate in ${escapeHtml(langLabel)}, or copy the prompt below into Gemini/ChatGPT and paste the explanation here...">${escapeHtml(shot.explanation || '')}</textarea>
+            <details class="explain-prompt-details">
+              <summary class="explain-prompt-summary">
+                <span>▸ Review / Edit Explanation Prompt (${isCustomExplainPrompt ? 'Edited' : 'Auto'})</span>
+                ${isCustomExplainPrompt ? `<button type="button" class="prompt-mini-btn" data-action="reset-explain-prompt">Reset</button>` : ''}
+              </summary>
+              <textarea class="prompt-textarea" data-field="explainPrompt" placeholder="Exact prompt sent to text model for frame explanation...">${escapeHtml(effectiveExplainPrompt)}</textarea>
+            </details>
+          </div>
+        </div>
+      `;
+
+      attachCardEvents(card, shot.id);
+      el.storyboardGrid.appendChild(card);
+    });
+
+    updateSummaryBadges();
+  }
+
+  function refreshPromptTextareaInCard(card, shot) {
+    if (shot.promptOverride === null || shot.promptOverride === undefined) {
+      const promptArea = card.querySelector('.prompt-textarea[data-field="prompt"]');
+      if (promptArea) promptArea.value = composeAutoPrompt(shot);
+    }
+    if (shot.explainPromptOverride === null || shot.explainPromptOverride === undefined) {
+      const explainArea = card.querySelector('.prompt-textarea[data-field="explainPrompt"]');
+      const idx = state.shots.findIndex(s => s.id === shot.id);
+      if (explainArea && idx !== -1) explainArea.value = composeExplainPrompt(shot, idx);
+    }
+  }
+
+  function attachCardEvents(card, shotId) {
+    // Inputs & textareas
+    card.querySelectorAll('[data-field]').forEach(input => {
+      const handler = (e) => {
+        const shot = state.shots.find(s => s.id === shotId);
+        if (!shot) return;
+        const field = e.target.dataset.field;
+
+        if (field === 'duration') {
+          shot.duration = Math.max(0.5, parseFloat(e.target.value) || 1);
+          updateSummaryBadges();
+        } else if (field === 'prompt') {
+          shot.promptOverride = e.target.value;
+          const badge = card.querySelector('.prompt-mode-badge');
+          if (badge) {
+            badge.textContent = 'Edited';
+            badge.classList.add('custom');
+          }
+        } else if (field === 'explanation') {
+          shot.explanation = e.target.value;
+        } else if (field === 'explainPrompt') {
+          shot.explainPromptOverride = e.target.value;
+        } else {
+          shot[field] = e.target.value;
+          refreshPromptTextareaInCard(card, shot);
+        }
+        saveState();
+      };
+
+      input.addEventListener('change', handler);
+      if (input.tagName === 'TEXTAREA') {
+        input.addEventListener('input', handler);
+      }
+    });
+
+    // Selection checkbox (tracks exact selection order!)
+    const checkbox = card.querySelector('[data-action="toggle-select"]');
+    if (checkbox) {
+      checkbox.addEventListener('change', (e) => {
+        const shot = state.shots.find(s => s.id === shotId);
+        if (!shot) return;
+        shot.selected = e.target.checked;
+        if (shot.selected) {
+          state.selectionOrder = (state.selectionOrder || []).filter(id => id !== shotId);
+          state.selectionOrder.push(shotId);
+        } else {
+          state.selectionOrder = (state.selectionOrder || []).filter(id => id !== shotId);
+        }
+        saveState();
+        renderGrid();
+      });
+    }
+
+    // Card button actions
+    card.addEventListener('click', (e) => {
+      const target = e.target.closest('[data-action]');
+      if (!target) return;
+      const action = target.dataset.action;
+
+      if (action === 'toggle-select') return;
+
+      if (action === 'toggle-char') {
+        const shot = state.shots.find(s => s.id === shotId);
+        const charId = target.dataset.charId;
+        if (!shot || !charId) return;
+        shot.characterIds = shot.characterIds || [];
+        if (shot.characterIds.includes(charId)) {
+          shot.characterIds = shot.characterIds.filter(id => id !== charId);
+        } else {
+          shot.characterIds.push(charId);
+        }
+        saveState();
+        renderGrid();
+      } else if (action === 'reset-prompt') {
+        const shot = state.shots.find(s => s.id === shotId);
+        if (!shot) return;
+        shot.promptOverride = null;
+        saveState();
+        renderGrid();
+      } else if (action === 'copy-prompt') {
+        const shot = state.shots.find(s => s.id === shotId);
+        if (!shot) return;
+        const promptText = getEffectivePrompt(shot);
+        copyTextToClipboard(promptText).then(() => {
+          const orig = target.textContent;
+          target.textContent = '✓ Copied';
+          target.classList.add('copied');
+          showToast('Prompt copied — paste directly into Gemini or ChatGPT');
+          setTimeout(() => {
+            target.textContent = orig;
+            target.classList.remove('copied');
+          }, 1600);
+        }).catch(() => showToast('Could not copy to clipboard'));
+      } else if (action === 'reset-explain-prompt') {
+        e.preventDefault();
+        e.stopPropagation();
+        const shot = state.shots.find(s => s.id === shotId);
+        if (!shot) return;
+        shot.explainPromptOverride = null;
+        saveState();
+        renderGrid();
+      } else if (action === 'copy-explain-prompt') {
+        const idx = state.shots.findIndex(s => s.id === shotId);
+        const shot = state.shots[idx];
+        if (!shot) return;
+        const text = getEffectiveExplainPrompt(shot, idx);
+        copyTextToClipboard(text).then(() => {
+          const orig = target.textContent;
+          target.textContent = '✓ Copied';
+          target.classList.add('copied');
+          showToast('Explanation prompt copied — paste into Gemini or ChatGPT');
+          setTimeout(() => {
+            target.textContent = orig;
+            target.classList.remove('copied');
+          }, 1600);
+        }).catch(() => showToast('Could not copy to clipboard'));
+      } else if (action === 'explain-frame') {
+        explainFrame(shotId);
+      } else if (action === 'upload-frame-img') {
+        const fileInput = card.querySelector('.card-upload-input');
+        if (fileInput) fileInput.click();
+      } else if (action === 'generate-frame') {
+        generateFrameImage(shotId);
+      } else if (action === 'open-sketch') {
+        openSketchModal(shotId);
+      } else if (action === 'duplicate') {
+        const idx = state.shots.findIndex(s => s.id === shotId);
+        if (idx !== -1) {
+          const copy = { ...state.shots[idx], id: uid('shot'), characterIds: [...(state.shots[idx].characterIds || [])] };
+          state.shots.splice(idx + 1, 0, copy);
+          saveState();
+          renderGrid();
+          showToast('Frame duplicated');
+        }
+      } else if (action === 'insert-after') {
+        const idx = state.shots.findIndex(s => s.id === shotId);
+        if (idx !== -1) {
+          state.shots.splice(idx + 1, 0, createBlankShot());
+          saveState();
+          renderGrid();
+        }
+      } else if (action === 'delete') {
+        if (state.shots.length <= 1) {
+          showToast('A scene must have at least one frame');
+          return;
+        }
+        state.shots = state.shots.filter(s => s.id !== shotId);
+        saveState();
+        renderGrid();
+        showToast('Frame removed');
+      }
+    });
+
+    // Quick per-card image upload (for pasting/importing images from Gemini/ChatGPT web)
+    const cardUploadInput = card.querySelector('.card-upload-input');
+    if (cardUploadInput) {
+      cardUploadInput.addEventListener('change', async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const shot = state.shots.find(s => s.id === shotId);
+        if (!shot) return;
+        try {
+          shot.imageData = await resizeImageDataUrl(file, 1280);
+          saveState();
+          renderGrid();
+          showToast('Image uploaded to frame');
+        } catch {
+          showToast('Could not load image file');
+        }
+        e.target.value = '';
+      });
+    }
+
+    // Drag & Drop Reorder
+    card.addEventListener('dragstart', (e) => {
+      if (['TEXTAREA', 'INPUT', 'SELECT', 'BUTTON'].includes(e.target.tagName)) {
+        e.preventDefault();
+        return;
+      }
+      dragSourceId = shotId;
+      card.classList.add('dragging');
+      e.dataTransfer.effectAllowed = 'move';
+    });
+    card.addEventListener('dragend', () => {
+      card.classList.remove('dragging');
+      document.querySelectorAll('.shot-card.drag-over').forEach(c => c.classList.remove('drag-over'));
+      dragSourceId = null;
+    });
+    card.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      if (dragSourceId && dragSourceId !== shotId) card.classList.add('drag-over');
+    });
+    card.addEventListener('dragleave', () => card.classList.remove('drag-over'));
+    card.addEventListener('drop', (e) => {
+      e.preventDefault();
+      card.classList.remove('drag-over');
+      if (!dragSourceId || dragSourceId === shotId) return;
+      const fromIdx = state.shots.findIndex(s => s.id === dragSourceId);
+      const toIdx = state.shots.findIndex(s => s.id === shotId);
+      if (fromIdx === -1 || toIdx === -1) return;
+      const [moved] = state.shots.splice(fromIdx, 1);
+      state.shots.splice(toIdx, 0, moved);
+      saveState();
+      renderGrid();
+    });
+  }
+
+  function createBlankShot() {
+    return {
+      id: uid('shot'),
+      selected: true,
+      size: 'MS',
+      angle: 'Eye Level',
+      movement: 'Static',
+      lens: '35mm',
+      duration: 3,
+      action: '',
+      dialogue: '',
+      characterIds: [],
+      promptOverride: null,
+      explanation: '',
+      explainPromptOverride: null,
+      imageData: '',
+      isGenerating: false,
+      isExplaining: false
+    };
+  }
+
+  // =========================================================================
+  // Gemini CLI Text Model Frame Explanation (English / Tinglish / Telugu)
+  // =========================================================================
+  async function explainFrame(shotId) {
+    const idx = state.shots.findIndex(s => s.id === shotId);
+    const shot = state.shots[idx];
+    if (!shot || shot.isExplaining) return false;
+
+    const prompt = getEffectiveExplainPrompt(shot, idx).trim();
+    if (!prompt) {
+      showToast('Add frame details or an explanation prompt first');
+      return false;
+    }
+
+    shot.isExplaining = true;
+    renderGrid();
+
+    try {
+      const resp = await fetch('/api/explain-frame', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          prompt,
+          textModel: getTextModel(),
+          frameImageDataUrl: shot.imageData || ''
+        })
+      });
+
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Explanation generation failed');
+
+      shot.explanation = data.explanation || '';
+      shot.isExplaining = false;
+      saveState();
+      renderGrid();
+      showToast(`Generated ${EXPLAIN_LANG_LABELS[state.explainLanguage || 'english']} explanation`);
+      return true;
+    } catch (err) {
+      shot.isExplaining = false;
+      renderGrid();
+      const msg = err.message || 'Explanation generation failed';
+      showToast(msg, 4500);
+      if (/api.?key|auth|credential|unauthenticated|401|403/i.test(msg)) {
+        openApiModal();
+      }
+      return false;
+    }
+  }
+
+  // =========================================================================
+  // Gemini CLI Image Generation (Single Frame & Batch Selected Frames)
+  // =========================================================================
+  async function generateFrameImage(shotId) {
+    const shot = state.shots.find(s => s.id === shotId);
+    if (!shot || shot.isGenerating) return false;
+
+    const prompt = getEffectivePrompt(shot).trim();
+    if (!prompt) {
+      showToast('Add a description or prompt before generating');
+      return false;
+    }
+
+    const refChars = getFrameCharacters(shot).filter(c => !!c.imageData);
+    const referenceImages = refChars.map(c => ({ name: c.name, dataUrl: c.imageData }));
+
+    shot.isGenerating = true;
+    renderGrid();
+
+    try {
+      const resp = await fetch('/api/generate-image', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          prompt,
+          aspectRatio: state.aspectRatio,
+          model: getImageModel(),
+          referenceImages
+        })
+      });
+
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.error || 'Image generation failed');
+      }
+
+      shot.imageData = data.imageUrl || data.dataUrl;
+      shot.isGenerating = false;
+      saveState();
+      renderGrid();
+      showToast(`Generated frame image (${data.model || getImageModel()})`);
+      return true;
+    } catch (err) {
+      shot.isGenerating = false;
+      renderGrid();
+      const msg = err.message || 'Image generation failed';
+      showToast(msg, 4500);
+      if (/api.?key|auth|credential|unauthenticated|401|403/i.test(msg)) {
+        openApiModal();
+      }
+      return false;
+    }
+  }
+
+  el.btnGenerateSelected.addEventListener('click', async () => {
+    if (isBatchGenerating) return;
+    const selectedShots = getSelectedShotsInOrder();
+    if (selectedShots.length === 0) {
+      showToast('Select at least one frame first');
+      return;
+    }
+
+    isBatchGenerating = true;
+    el.batchProgressText.classList.remove('hidden');
+    updateSummaryBadges();
+
+    let okCount = 0;
+    for (let i = 0; i < selectedShots.length; i++) {
+      el.batchProgressText.textContent = `Generating image ${i + 1} of ${selectedShots.length}...`;
+      const ok = await generateFrameImage(selectedShots[i].id);
+      if (ok) okCount++;
+      else break;
+    }
+
+    isBatchGenerating = false;
+    el.batchProgressText.classList.add('hidden');
+    updateSummaryBadges();
+    if (okCount > 0) {
+      showToast(`Finished generating ${okCount} frame image${okCount === 1 ? '' : 's'}`);
+    }
+  });
+
+  el.btnExplainSelected.addEventListener('click', async () => {
+    if (isBatchGenerating) return;
+    const selectedShots = getSelectedShotsInOrder();
+    if (selectedShots.length === 0) {
+      showToast('Select at least one frame first');
+      return;
+    }
+
+    isBatchGenerating = true;
+    el.batchProgressText.classList.remove('hidden');
+    updateSummaryBadges();
+
+    let okCount = 0;
+    for (let i = 0; i < selectedShots.length; i++) {
+      el.batchProgressText.textContent = `Explaining ${i + 1} of ${selectedShots.length} (${EXPLAIN_LANG_LABELS[state.explainLanguage]})...`;
+      const ok = await explainFrame(selectedShots[i].id);
+      if (ok) okCount++;
+      else break;
+    }
+
+    isBatchGenerating = false;
+    el.batchProgressText.classList.add('hidden');
+    updateSummaryBadges();
+    if (okCount > 0) {
+      showToast(`Generated ${okCount} frame explanation${okCount === 1 ? '' : 's'}`);
+    }
+  });
+
+  el.btnCopySelectedPrompts.addEventListener('click', async () => {
+    const selected = getSelectedShotsInOrder();
+    if (selected.length === 0) {
+      showToast('Select at least one frame first');
+      return;
+    }
+    const combined = selected.map((shot, orderIdx) => {
+      const gridIdx = state.shots.findIndex(s => s.id === shot.id);
+      const num = formatShotNum(gridIdx);
+      return [
+        `=== #${orderIdx + 1} — FRAME ${num} (${shot.size} • ${shot.angle} • ${shot.lens}) ===`,
+        `[IMAGE PROMPT]`,
+        getEffectivePrompt(shot),
+        ``,
+        `[EXPLANATION PROMPT — ${EXPLAIN_LANG_LABELS[state.explainLanguage || 'english']}]`,
+        getEffectiveExplainPrompt(shot, gridIdx)
+      ].join('\n');
+    }).join('\n\n' + '-'.repeat(50) + '\n\n');
+    try {
+      await copyTextToClipboard(combined);
+      showToast(`Copied prompts for ${selected.length} frames (in selection order)`);
+    } catch {
+      showToast('Could not copy prompts to clipboard');
+    }
+  });
+
+  el.btnSelectAll.addEventListener('click', () => {
+    state.shots.forEach(s => { s.selected = true; });
+    state.selectionOrder = state.shots.map(s => s.id);
+    saveState();
+    renderGrid();
+  });
+
+  el.btnDeselectAll.addEventListener('click', () => {
+    state.shots.forEach(s => { s.selected = false; });
+    state.selectionOrder = [];
+    saveState();
+    renderGrid();
+  });
+
+  // =========================================================================
+  // Character Reference Modal
+  // =========================================================================
+  function renderCharRefPreview() {
+    if (editingCharTempImg) {
+      el.charRefPreview.innerHTML = `<img src="${editingCharTempImg}" alt="Character Reference" />`;
+    } else {
+      el.charRefPreview.innerHTML = `<span>No Reference Image</span>`;
+    }
+  }
+
+  function openCharacterModal(charId = null) {
+    editingCharId = charId;
+    if (charId) {
+      const char = state.characters.find(c => c.id === charId);
+      if (!char) return;
+      el.characterModalTitle.textContent = `Edit Character — ${char.name}`;
+      el.charNameInput.value = char.name;
+      el.charDescInput.value = char.description || '';
+      editingCharTempImg = char.imageData || '';
+      el.btnDeleteChar.classList.remove('hidden');
+    } else {
+      el.characterModalTitle.textContent = 'Add Character Reference';
+      el.charNameInput.value = '';
+      el.charDescInput.value = '';
+      editingCharTempImg = '';
+      el.btnDeleteChar.classList.add('hidden');
+    }
+    renderCharRefPreview();
+    el.characterModal.classList.remove('hidden');
+  }
+
+  function closeCharacterModal() {
+    el.characterModal.classList.add('hidden');
+    editingCharId = null;
+  }
+
+  el.btnAddCharacter.addEventListener('click', () => openCharacterModal(null));
+  el.btnCloseCharModal.addEventListener('click', closeCharacterModal);
+  el.btnCancelChar.addEventListener('click', closeCharacterModal);
+
+  el.btnUploadCharImg.addEventListener('click', () => el.charImgInput.click());
+  el.charImgInput.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      editingCharTempImg = await resizeImageDataUrl(file, 768);
+      renderCharRefPreview();
+    } catch {
+      showToast('Could not read image file');
+    }
+    e.target.value = '';
+  });
+
+  el.btnClearCharImg.addEventListener('click', () => {
+    editingCharTempImg = '';
+    renderCharRefPreview();
+  });
+
+  el.btnGenCharImg.addEventListener('click', async () => {
+    const name = el.charNameInput.value.trim();
+    const description = el.charDescInput.value.trim();
+    if (!description) {
+      showToast('Enter a visual appearance description first');
+      return;
+    }
+
+    el.btnGenCharImg.disabled = true;
+    el.btnGenCharImg.textContent = 'Generating...';
+    try {
+      const resp = await fetch('/api/generate-character', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({ name, description, visualStyle: state.visualStyle })
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Failed to generate portrait');
+      editingCharTempImg = data.dataUrl || data.imageUrl;
+      renderCharRefPreview();
+      showToast('Character reference portrait generated');
+    } catch (err) {
+      showToast(err.message || 'Portrait generation failed', 4000);
+      if (/api.?key|auth|credential/i.test(err.message || '')) openApiModal();
+    } finally {
+      el.btnGenCharImg.disabled = false;
+      el.btnGenCharImg.textContent = '✨ Generate Portrait';
+    }
+  });
+
+  el.btnSaveChar.addEventListener('click', () => {
+    const name = el.charNameInput.value.trim();
+    const description = el.charDescInput.value.trim();
+    if (!name) {
+      showToast('Character name is required');
+      return;
+    }
+    if (editingCharId) {
+      const char = state.characters.find(c => c.id === editingCharId);
+      if (char) {
+        char.name = name;
+        char.description = description;
+        char.imageData = editingCharTempImg;
+      }
+    } else {
+      state.characters.push({
+        id: uid('char'),
+        name,
+        description,
+        imageData: editingCharTempImg
+      });
+    }
+    saveState();
+    renderCharacterBar();
+    renderGrid();
+    closeCharacterModal();
+    showToast(`Saved character "${name}"`);
+  });
+
+  el.btnDeleteChar.addEventListener('click', () => {
+    if (!editingCharId) return;
+    state.characters = state.characters.filter(c => c.id !== editingCharId);
+    state.shots.forEach(s => {
+      s.characterIds = (s.characterIds || []).filter(id => id !== editingCharId);
+    });
+    saveState();
+    renderCharacterBar();
+    renderGrid();
+    closeCharacterModal();
+    showToast('Character removed');
+  });
+
+  // =========================================================================
+  // Vague Scene Idea Expansion Modal (Gemini CLI)
+  // =========================================================================
+  function openExpandModal() {
+    if (state.characters.length > 0) {
+      el.expandCastPreview.innerHTML = `<strong>Characters passed to Gemini:</strong> ${state.characters.map(c => escapeHtml(c.name)).join(', ')}`;
+    } else {
+      el.expandCastPreview.innerHTML = `<strong>Tip:</strong> Define characters in the Character References bar first so Gemini automatically assigns them to frames.`;
+    }
+    el.expandModal.classList.remove('hidden');
+  }
+
+  function closeExpandModal() {
+    el.expandModal.classList.add('hidden');
+  }
+
+  el.btnExpandScene.addEventListener('click', openExpandModal);
+  el.btnCloseExpandModal.addEventListener('click', closeExpandModal);
+  el.btnCancelExpand.addEventListener('click', closeExpandModal);
+
+  document.querySelectorAll('.preset-chip[data-vague]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      el.vagueSceneInput.value = btn.dataset.vague;
+    });
+  });
+
+  // Expand using Gemini CLI (/api/expand)
+  el.btnRunExpandGemini.addEventListener('click', async () => {
+    const vagueInput = el.vagueSceneInput.value.trim();
+    if (!vagueInput) {
+      showToast('Enter a scene idea to expand');
+      return;
+    }
+
+    const frameCount = Number(el.expandFrameCount.value) || 6;
+    const replaceMode = el.expandReplaceMode.value === 'replace';
+
+    el.btnRunExpandGemini.disabled = true;
+    el.expandBtnLabel.textContent = 'Expanding with Gemini...';
+
+    try {
+      const resp = await fetch('/api/expand', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          vagueInput,
+          frameCount,
+          textModel: getTextModel(),
+          visualStyle: state.visualStyle,
+          aspectRatio: state.aspectRatio,
+          characters: state.characters.map(c => ({ name: c.name, description: c.description }))
+        })
+      });
+
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Expansion failed');
+
+      if (!Array.isArray(data.frames) || data.frames.length === 0) {
+        throw new Error('Gemini returned no frames');
+      }
+
+      if (replaceMode) {
+        if (data.projectTitle) state.projectTitle = data.projectTitle;
+        if (data.sceneSlug) state.sceneSlug = data.sceneSlug;
+      }
+
+      const newShots = data.frames.map(f => {
+        const matchedCharIds = [];
+        if (Array.isArray(f.characterNames)) {
+          f.characterNames.forEach(cname => {
+            const found = state.characters.find(c => c.name.toLowerCase() === String(cname).toLowerCase());
+            if (found) matchedCharIds.push(found.id);
+          });
+        }
+        return {
+          id: uid('shot'),
+          selected: true,
+          size: SHOT_SIZES.includes(f.size) ? f.size : 'MS',
+          angle: ANGLES.includes(f.angle) ? f.angle : 'Eye Level',
+          movement: MOVEMENTS.includes(f.movement) ? f.movement : 'Static',
+          lens: LENSES.includes(f.lens) ? f.lens : '35mm',
+          duration: Number(f.duration) > 0 ? Number(f.duration) : 4,
+          action: f.action || '',
+          dialogue: f.dialogue || '',
+          characterIds: matchedCharIds,
+          promptOverride: f.imagePrompt || null,
+          imageData: '',
+          isGenerating: false
+        };
+      });
+
+      if (replaceMode) state.shots = newShots;
+      else state.shots.push(...newShots);
+
+      saveState();
+      syncHeaderInputs();
+      renderGrid();
+      closeExpandModal();
+      showToast(`Expanded into ${newShots.length} frames! Review prompts & click Generate.`);
+    } catch (err) {
+      showToast(err.message || 'Scene expansion failed', 4500);
+      if (/api.?key|auth|credential/i.test(err.message || '')) openApiModal();
+    } finally {
+      el.btnRunExpandGemini.disabled = false;
+      el.expandBtnLabel.textContent = '✨ Expand with Gemini';
+    }
+  });
+
+  // Quick Local Split fallback (no API call)
+  el.btnRunExpandQuick.addEventListener('click', () => {
+    const raw = el.vagueSceneInput.value.trim();
+    if (!raw) {
+      showToast('Enter a scene idea or beat lines first');
+      return;
+    }
+    const parts = raw.split(/\n+|(?<=[.!?])\s+/).map(s => s.trim()).filter(Boolean);
+    const replaceMode = el.expandReplaceMode.value === 'replace';
+    const sizes = ['WS', 'MS', 'MCU', 'CU', 'OTS', 'WS'];
+    const newShots = parts.map((line, i) => ({
+      id: uid('shot'),
+      selected: true,
+      size: sizes[i % sizes.length],
+      angle: 'Eye Level',
+      movement: i === 0 ? 'Static' : 'Dolly In',
+      lens: sizes[i % sizes.length] === 'WS' ? '24mm' : '50mm',
+      duration: 4,
+      action: line,
+      dialogue: '',
+      characterIds: state.characters.filter(c => line.toLowerCase().includes(c.name.toLowerCase())).map(c => c.id),
+      promptOverride: null,
+      imageData: '',
+      isGenerating: false
+    }));
+
+    if (replaceMode) state.shots = newShots;
+    else state.shots.push(...newShots);
+
+    saveState();
+    renderGrid();
+    closeExpandModal();
+    showToast(`Split into ${newShots.length} frames locally`);
+  });
+
+  // =========================================================================
+  // Gemini CLI Settings Modal
+  // =========================================================================
+  function openApiModal() {
+    el.geminiApiKeyInput.value = getApiKey();
+    el.geminiImageModelSelect.value = getImageModel();
+    el.geminiTextModelSelect.value = getTextModel();
+    el.apiModal.classList.remove('hidden');
+    checkCliStatus();
+  }
+
+  function closeApiModal() {
+    el.apiModal.classList.add('hidden');
+  }
+
+  el.btnApiSettings.addEventListener('click', openApiModal);
+  el.btnCloseApiModal.addEventListener('click', closeApiModal);
+  el.btnCancelApi.addEventListener('click', closeApiModal);
+  el.btnSaveApi.addEventListener('click', async () => {
+    const key = el.geminiApiKeyInput.value.trim();
+    if (key) localStorage.setItem(API_KEY_STORAGE, key);
+    else localStorage.removeItem(API_KEY_STORAGE);
+    localStorage.setItem(MODEL_STORAGE, el.geminiImageModelSelect.value);
+    localStorage.setItem(TEXT_MODEL_STORAGE, el.geminiTextModelSelect.value);
+    await checkCliStatus();
+    closeApiModal();
+    showToast('Gemini CLI settings saved');
+  });
+
+  // =========================================================================
+  // Selection-Order Frame-by-Frame PDF Export Modal
+  // =========================================================================
+  function openPdfModal() {
+    syncSelectionOrder();
+    const selectedCount = state.selectionOrder.length;
+    el.pdfScopeSelect.options[0].text = `Selected Frames in Selection Order (${selectedCount})`;
+    el.pdfScopeSelect.options[1].text = `All Frames in Scene (${state.shots.length})`;
+    el.pdfScopeSelect.value = selectedCount > 0 ? 'selected' : 'all';
+    el.pdfModal.classList.remove('hidden');
+  }
+
+  function closePdfModal() {
+    el.pdfModal.classList.add('hidden');
+  }
+
+  el.btnExportPdfModal.addEventListener('click', openPdfModal);
+  el.btnClosePdfModal.addEventListener('click', closePdfModal);
+  el.btnCancelPdf.addEventListener('click', closePdfModal);
+
+  function buildPdfExportDom(orderedShots, layout, opts) {
+    const { includeDetails, includeExplanation, includeDialogue, includePrompt } = opts;
+    const totalSec = orderedShots.reduce((sum, s) => sum + (parseFloat(s.duration) || 0), 0);
+    const langLabel = EXPLAIN_LANG_LABELS[state.explainLanguage || 'english'] || 'English';
+
+    const headerHtml = `
+      <div class="pdf-page-header">
+        <div>
+          <h1>${escapeHtml(state.projectTitle || 'UNTITLED PROJECT')}</h1>
+          <div class="pdf-slug">SCENE ${escapeHtml(state.sceneNumber || '1')} — ${escapeHtml(state.sceneSlug || 'UNTITLED SCENE')}</div>
+        </div>
+        <div class="pdf-meta">
+          <div><strong>Director:</strong> ${escapeHtml(state.director || '—')} • <strong>Aspect:</strong> ${escapeHtml(ASPECT_LABELS[state.aspectRatio] || state.aspectRatio)}</div>
+          <div><strong>Frames:</strong> ${orderedShots.length} • <strong>Runtime:</strong> ${formatDuration(totalSec)}${includeExplanation ? ` • <strong>Language:</strong> ${escapeHtml(langLabel)}` : ''}</div>
+        </div>
+      </div>
+    `;
+
+    const framesHtml = orderedShots.map((shot, orderIdx) => {
+      const gridIdx = state.shots.findIndex(s => s.id === shot.id);
+      const frameNum = formatShotNum(gridIdx);
+      const chars = getFrameCharacters(shot);
+      const charText = chars.length > 0 ? ` • Cast: ${chars.map(c => c.name).join(', ')}` : '';
+      const hasGeneratedExplain = !!(shot.explanation && shot.explanation.trim());
+      const explanationText = hasGeneratedExplain
+        ? shot.explanation.trim()
+        : (shot.action && shot.action.trim() ? shot.action.trim() : '');
+      const explainLabel = hasGeneratedExplain
+        ? `Frame Explanation (${langLabel})`
+        : 'Scene Action';
+
+      const hasDialogue = includeDialogue && shot.dialogue && shot.dialogue.trim();
+      const hasExplanation = includeExplanation && !!explanationText;
+      const showCard = hasExplanation || hasDialogue || includePrompt;
+
+      return `
+        <article class="pdf-frame-item">
+          ${layout === 'frame-by-frame' ? headerHtml : ''}
+          <div class="pdf-frame-topbar">
+            <span class="pdf-order-badge">#${orderIdx + 1} • FRAME ${frameNum}</span>
+            ${includeDetails
+              ? `<span class="pdf-specs-line">${escapeHtml(shot.size)} • ${escapeHtml(shot.angle)} • ${escapeHtml(shot.movement)} • ${escapeHtml(shot.lens)} • ${shot.duration}s${escapeHtml(charText)}</span>`
+              : ''
+            }
+          </div>
+          <div class="pdf-image-box">
+            ${shot.imageData
+              ? `<img src="${shot.imageData}" alt="Frame ${frameNum}" />`
+              : `<div class="pdf-image-placeholder">No image generated for Frame ${frameNum}</div>`
+            }
+          </div>
+          ${showCard ? `
+            <div class="pdf-explanation-card">
+              ${hasExplanation ? `
+                <div class="pdf-section-label">${escapeHtml(explainLabel)}</div>
+                <div class="pdf-explanation-text">${escapeHtml(explanationText)}</div>
+              ` : ''}
+              ${hasDialogue ? `<div class="pdf-dialogue-text">${escapeHtml(shot.dialogue.trim())}</div>` : ''}
+              ${includePrompt ? `<div class="pdf-prompt-text"><strong>Prompt:</strong> ${escapeHtml(getEffectivePrompt(shot))}</div>` : ''}
+            </div>
+          ` : ''}
+        </article>
+      `;
+    }).join('');
+
+    el.pdfExportRoot.className = `pdf-export-root print-only layout-${layout}`;
+    if (layout === 'sheet') {
+      el.pdfExportRoot.innerHTML = `${headerHtml}<div class="pdf-sheet-grid">${framesHtml}</div>`;
+    } else {
+      el.pdfExportRoot.innerHTML = framesHtml;
+    }
+  }
+
+  el.btnConfirmPdfExport.addEventListener('click', () => {
+    const scope = el.pdfScopeSelect.value;
+    const layout = el.pdfLayoutSelect.value;
+    const opts = {
+      includeDetails: el.chkPdfIncludeDetails.checked,
+      includeExplanation: el.chkPdfIncludeExplanation.checked,
+      includeDialogue: el.chkPdfIncludeDialogue.checked,
+      includePrompt: el.chkPdfIncludePrompt.checked
+    };
+
+    const orderedShots = scope === 'selected' ? getSelectedShotsInOrder() : [...state.shots];
+    if (orderedShots.length === 0) {
+      showToast('No frames selected — select frames or choose All Frames');
+      return;
+    }
+
+    buildPdfExportDom(orderedShots, layout, opts);
+    closePdfModal();
+
+    setTimeout(() => {
+      window.print();
+    }, 100);
+  });
+
+  // =========================================================================
+  // Interactive Frame Sketcher / Annotator
+  // =========================================================================
+  function drawStampOnContext(targetCtx, w, h, stampType, strokeColor = '#1d222b') {
+    targetCtx.save();
+    targetCtx.strokeStyle = strokeColor;
+    targetCtx.fillStyle = strokeColor;
+    targetCtx.lineCap = 'round';
+    targetCtx.lineJoin = 'round';
+
+    const drawArrow = (x1, y1, x2, y2, color = '#e5484d', width = 4) => {
+      targetCtx.save();
+      targetCtx.strokeStyle = color;
+      targetCtx.fillStyle = color;
+      targetCtx.lineWidth = width;
+      targetCtx.beginPath();
+      targetCtx.moveTo(x1, y1);
+      targetCtx.lineTo(x2, y2);
+      targetCtx.stroke();
+      const angle = Math.atan2(y2 - y1, x2 - x1);
+      const head = 14 + width;
+      targetCtx.beginPath();
+      targetCtx.moveTo(x2, y2);
+      targetCtx.lineTo(x2 - head * Math.cos(angle - Math.PI / 6), y2 - head * Math.sin(angle - Math.PI / 6));
+      targetCtx.lineTo(x2 - head * Math.cos(angle + Math.PI / 6), y2 - head * Math.sin(angle + Math.PI / 6));
+      targetCtx.closePath();
+      targetCtx.fill();
+      targetCtx.restore();
+    };
+
+    const drawPerson = (cx, groundY, scale) => {
+      targetCtx.save();
+      targetCtx.lineWidth = 3.2;
+      targetCtx.fillStyle = 'rgba(29, 34, 43, 0.12)';
+      targetCtx.beginPath();
+      targetCtx.arc(cx, groundY - 125 * scale, 18 * scale, 0, Math.PI * 2);
+      targetCtx.fill();
+      targetCtx.stroke();
+      targetCtx.beginPath();
+      targetCtx.moveTo(cx - 28 * scale, groundY - 96 * scale);
+      targetCtx.quadraticCurveTo(cx, groundY - 106 * scale, cx + 28 * scale, groundY - 96 * scale);
+      targetCtx.lineTo(cx + 22 * scale, groundY - 38 * scale);
+      targetCtx.lineTo(cx - 22 * scale, groundY - 38 * scale);
+      targetCtx.closePath();
+      targetCtx.fill();
+      targetCtx.stroke();
+      targetCtx.beginPath();
+      targetCtx.moveTo(cx - 12 * scale, groundY - 38 * scale);
+      targetCtx.lineTo(cx - 16 * scale, groundY);
+      targetCtx.moveTo(cx + 12 * scale, groundY - 38 * scale);
+      targetCtx.lineTo(cx + 16 * scale, groundY);
+      targetCtx.stroke();
+      targetCtx.restore();
+    };
+
+    if (stampType === 'horizon') {
+      const hy = h * 0.54;
+      targetCtx.lineWidth = 2;
+      targetCtx.strokeStyle = 'rgba(29, 34, 43, 0.45)';
+      targetCtx.beginPath();
+      targetCtx.moveTo(0, hy);
+      targetCtx.lineTo(w, hy);
+      targetCtx.stroke();
+      [-0.6, -0.25, 0.25, 0.6].forEach(off => {
+        targetCtx.beginPath();
+        targetCtx.moveTo(w * 0.5, hy);
+        targetCtx.lineTo(w * (0.5 + off * 1.4), h);
+        targetCtx.stroke();
+      });
+    } else if (stampType === 'person-center') {
+      drawPerson(w * 0.5, h * 0.88, Math.min(w, h) / 280);
+    } else if (stampType === 'two-shot') {
+      const sc = Math.min(w, h) / 290;
+      drawPerson(w * 0.34, h * 0.9, sc);
+      drawPerson(w * 0.66, h * 0.9, sc);
+    } else if (stampType === 'closeup') {
+      targetCtx.lineWidth = 3.5;
+      targetCtx.fillStyle = 'rgba(29, 34, 43, 0.1)';
+      targetCtx.beginPath();
+      targetCtx.ellipse(w * 0.5, h * 0.42, w * 0.11, h * 0.22, 0, 0, Math.PI * 2);
+      targetCtx.fill();
+      targetCtx.stroke();
+      targetCtx.beginPath();
+      targetCtx.moveTo(w * 0.18, h);
+      targetCtx.quadraticCurveTo(w * 0.28, h * 0.72, w * 0.44, h * 0.68);
+      targetCtx.lineTo(w * 0.56, h * 0.68);
+      targetCtx.quadraticCurveTo(w * 0.72, h * 0.72, w * 0.82, h);
+      targetCtx.stroke();
+    } else if (stampType === 'ots') {
+      targetCtx.fillStyle = 'rgba(20, 22, 26, 0.82)';
+      targetCtx.beginPath();
+      targetCtx.moveTo(0, h);
+      targetCtx.lineTo(0, h * 0.32);
+      targetCtx.quadraticCurveTo(w * 0.18, h * 0.28, w * 0.26, h * 0.52);
+      targetCtx.quadraticCurveTo(w * 0.32, h * 0.75, w * 0.36, h);
+      targetCtx.closePath();
+      targetCtx.fill();
+      targetCtx.lineWidth = 3;
+      targetCtx.beginPath();
+      targetCtx.ellipse(w * 0.67, h * 0.38, w * 0.075, h * 0.15, 0, 0, Math.PI * 2);
+      targetCtx.stroke();
+    } else if (stampType === 'pan-right') {
+      drawArrow(w * 0.25, h * 0.5, w * 0.78, h * 0.5, '#e5484d', 5);
+    } else if (stampType === 'zoom-in') {
+      targetCtx.strokeStyle = '#e5484d';
+      targetCtx.lineWidth = 2.5;
+      targetCtx.setLineDash([8, 6]);
+      targetCtx.strokeRect(w * 0.26, h * 0.24, w * 0.48, h * 0.52);
+      targetCtx.setLineDash([]);
+      drawArrow(w * 0.12, h * 0.14, w * 0.24, h * 0.23, '#e5484d', 3.5);
+      drawArrow(w * 0.88, h * 0.14, w * 0.76, h * 0.23, '#e5484d', 3.5);
+    }
+    targetCtx.restore();
+  }
+
+  function resizeSketchCanvasForAspect() {
+    const ratio = parseFloat(state.aspectRatio) || 1.7778;
+    const baseW = 960;
+    const baseH = Math.round(baseW / ratio);
+    el.sketchCanvas.width = baseW;
+    el.sketchCanvas.height = baseH;
+    el.sketchPreviewCanvas.width = baseW;
+    el.sketchPreviewCanvas.height = baseH;
+  }
+
+  function pushHistory() {
+    undoStack.push(el.sketchCanvas.toDataURL('image/png'));
+    if (undoStack.length > MAX_HISTORY) undoStack.shift();
+    redoStack = [];
+  }
+
+  function restoreCanvasFromDataUrl(dataUrl) {
+    const img = new Image();
+    img.onload = () => {
+      ctx.clearRect(0, 0, el.sketchCanvas.width, el.sketchCanvas.height);
+      ctx.drawImage(img, 0, 0, el.sketchCanvas.width, el.sketchCanvas.height);
+    };
+    img.src = dataUrl;
+  }
+
+  function fillPaperBackground(color) {
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.fillRect(0, 0, el.sketchCanvas.width, el.sketchCanvas.height);
+    ctx.restore();
+  }
+
+  function openSketchModal(shotId) {
+    const idx = state.shots.findIndex(s => s.id === shotId);
+    if (idx === -1) return;
+    const shot = state.shots[idx];
+    sketchShotId = shotId;
+    el.sketchModalTitle.textContent = `Frame Sketcher — FRAME ${formatShotNum(idx)}`;
+
+    resizeSketchCanvasForAspect();
+    fillPaperBackground(sketchPaper);
+    undoStack = [];
+    redoStack = [];
+
+    if (shot.imageData) {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        ctx.drawImage(img, 0, 0, el.sketchCanvas.width, el.sketchCanvas.height);
+        pushHistory();
+      };
+      img.src = shot.imageData;
+    } else {
+      pushHistory();
+    }
+    el.sketchModal.classList.remove('hidden');
+  }
+
+  function closeSketchModal() {
+    el.sketchModal.classList.add('hidden');
+    sketchShotId = null;
+  }
+
+  function getCanvasCoords(e) {
+    const rect = el.sketchCanvas.getBoundingClientRect();
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    return {
+      x: ((clientX - rect.left) / rect.width) * el.sketchCanvas.width,
+      y: ((clientY - rect.top) / rect.height) * el.sketchCanvas.height
+    };
+  }
+
+  function drawShape(targetCtx, tool, x1, y1, x2, y2, color, size) {
+    targetCtx.save();
+    targetCtx.strokeStyle = color;
+    targetCtx.fillStyle = color;
+    targetCtx.lineWidth = size;
+    targetCtx.lineCap = 'round';
+    targetCtx.lineJoin = 'round';
+
+    if (tool === 'line') {
+      targetCtx.beginPath();
+      targetCtx.moveTo(x1, y1);
+      targetCtx.lineTo(x2, y2);
+      targetCtx.stroke();
+    } else if (tool === 'arrow') {
+      targetCtx.beginPath();
+      targetCtx.moveTo(x1, y1);
+      targetCtx.lineTo(x2, y2);
+      targetCtx.stroke();
+      const angle = Math.atan2(y2 - y1, x2 - x1);
+      const headLen = Math.max(14, size * 3.5);
+      targetCtx.beginPath();
+      targetCtx.moveTo(x2, y2);
+      targetCtx.lineTo(x2 - headLen * Math.cos(angle - Math.PI / 6), y2 - headLen * Math.sin(angle - Math.PI / 6));
+      targetCtx.lineTo(x2 - headLen * Math.cos(angle + Math.PI / 6), y2 - headLen * Math.sin(angle + Math.PI / 6));
+      targetCtx.closePath();
+      targetCtx.fill();
+    } else if (tool === 'rect') {
+      targetCtx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    } else if (tool === 'ellipse') {
+      targetCtx.beginPath();
+      targetCtx.ellipse((x1 + x2) / 2, (y1 + y2) / 2, Math.abs(x2 - x1) / 2, Math.abs(y2 - y1) / 2, 0, 0, Math.PI * 2);
+      targetCtx.stroke();
+    }
+    targetCtx.restore();
+  }
+
+  function handlePointerDown(e) {
+    e.preventDefault();
+    isDrawing = true;
+    const { x, y } = getCanvasCoords(e);
+    startX = x;
+    startY = y;
+
+    if (sketchTool === 'pen' || sketchTool === 'marker' || sketchTool === 'eraser') {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = sketchTool === 'eraser' ? sketchPaper : sketchColor;
+      ctx.lineWidth = sketchTool === 'pen' ? sketchSize : sketchSize * 3.2;
+      ctx.globalAlpha = sketchTool === 'marker' ? 0.28 : 1;
+      ctx.lineTo(x + 0.1, y + 0.1);
+      ctx.stroke();
+    }
+  }
+
+  function handlePointerMove(e) {
+    if (!isDrawing) return;
+    e.preventDefault();
+    const { x, y } = getCanvasCoords(e);
+    if (sketchTool === 'pen' || sketchTool === 'marker' || sketchTool === 'eraser') {
+      ctx.lineTo(x, y);
+      ctx.stroke();
+    } else {
+      pCtx.clearRect(0, 0, el.sketchPreviewCanvas.width, el.sketchPreviewCanvas.height);
+      drawShape(pCtx, sketchTool, startX, startY, x, y, sketchColor, sketchSize);
+    }
+  }
+
+  function handlePointerUp(e) {
+    if (!isDrawing) return;
+    isDrawing = false;
+    if (sketchTool === 'pen' || sketchTool === 'marker' || sketchTool === 'eraser') {
+      ctx.restore();
+    } else {
+      const rect = el.sketchCanvas.getBoundingClientRect();
+      const clientX = e.changedTouches ? e.changedTouches[0].clientX : e.clientX;
+      const clientY = e.changedTouches ? e.changedTouches[0].clientY : e.clientY;
+      const endX = ((clientX - rect.left) / rect.width) * el.sketchCanvas.width;
+      const endY = ((clientY - rect.top) / rect.height) * el.sketchCanvas.height;
+      pCtx.clearRect(0, 0, el.sketchPreviewCanvas.width, el.sketchPreviewCanvas.height);
+      drawShape(ctx, sketchTool, startX, startY, endX, endY, sketchColor, sketchSize);
+    }
+    pushHistory();
+  }
+
+  el.sketchCanvas.addEventListener('mousedown', handlePointerDown);
+  window.addEventListener('mousemove', handlePointerMove);
+  window.addEventListener('mouseup', handlePointerUp);
+  el.sketchCanvas.addEventListener('touchstart', handlePointerDown, { passive: false });
+  window.addEventListener('touchmove', handlePointerMove, { passive: false });
+  window.addEventListener('touchend', handlePointerUp);
+
+  document.querySelectorAll('.tool-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tool-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      sketchTool = btn.dataset.tool;
+    });
+  });
+
+  document.querySelectorAll('.color-swatch').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.color-swatch').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      sketchColor = btn.dataset.color;
+    });
+  });
+
+  el.brushSize.addEventListener('input', () => {
+    sketchSize = Number(el.brushSize.value);
+    el.brushSizeVal.textContent = `${sketchSize}px`;
+  });
+
+  el.paperToneSelect.addEventListener('change', () => {
+    sketchPaper = el.paperToneSelect.value;
+    fillPaperBackground(sketchPaper);
+    pushHistory();
+  });
+
+  el.btnToggleGuides.addEventListener('click', () => {
+    el.btnToggleGuides.classList.toggle('active');
+    el.guidesOverlay.classList.toggle('hidden');
+  });
+
+  el.btnUndo.addEventListener('click', () => {
+    if (undoStack.length <= 1) return;
+    redoStack.push(undoStack.pop());
+    restoreCanvasFromDataUrl(undoStack[undoStack.length - 1]);
+  });
+
+  el.btnRedo.addEventListener('click', () => {
+    if (!redoStack.length) return;
+    const next = redoStack.pop();
+    undoStack.push(next);
+    restoreCanvasFromDataUrl(next);
+  });
+
+  el.btnClearCanvas.addEventListener('click', () => {
+    fillPaperBackground(sketchPaper);
+    pushHistory();
+  });
+
+  document.querySelectorAll('.stamp-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const stroke = sketchPaper === '#1c2028' ? '#eef2f6' : '#1d222b';
+      drawStampOnContext(ctx, el.sketchCanvas.width, el.sketchCanvas.height, btn.dataset.stamp, stroke);
+      pushHistory();
+    });
+  });
+
+  el.btnUploadFrameImg.addEventListener('click', () => el.frameImgInput.click());
+  el.frameImgInput.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const dataUrl = await resizeImageDataUrl(file, 1024);
+    const img = new Image();
+    img.onload = () => {
+      const cw = el.sketchCanvas.width;
+      const ch = el.sketchCanvas.height;
+      const scale = Math.max(cw / img.width, ch / img.height);
+      const dw = img.width * scale;
+      const dh = img.height * scale;
+      ctx.drawImage(img, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
+      pushHistory();
+      showToast('Reference image placed on canvas');
+    };
+    img.src = dataUrl;
+    e.target.value = '';
+  });
+
+  el.btnCancelSketch.addEventListener('click', closeSketchModal);
+  el.btnSaveSketch.addEventListener('click', () => {
+    const shot = state.shots.find(s => s.id === sketchShotId);
+    if (shot) {
+      shot.imageData = el.sketchCanvas.toDataURL('image/jpeg', 0.88);
+      saveState();
+      renderGrid();
+      showToast('Frame saved');
+    }
+    closeSketchModal();
+  });
+
+  // =========================================================================
+  // Animatic Theater Player
+  // =========================================================================
+  function getTotalAnimDuration() {
+    return state.shots.reduce((sum, s) => sum + (parseFloat(s.duration) || 3), 0);
+  }
+
+  function getElapsedBeforeShot(idx) {
+    let total = 0;
+    for (let i = 0; i < idx; i++) total += parseFloat(state.shots[i].duration) || 3;
+    return total;
+  }
+
+  function renderAnimaticFrame() {
+    if (!state.shots.length) return;
+    const shot = state.shots[animIndex];
+    const totalDur = getTotalAnimDuration();
+    const currentTotal = getElapsedBeforeShot(animIndex) + animElapsedInShot;
+
+    el.animaticShotTag.textContent = `FRAME ${formatShotNum(animIndex)} / ${formatShotNum(state.shots.length - 1)}`;
+    el.animaticCameraTag.textContent = `${shot.size} • ${shot.angle} • ${shot.movement} • ${shot.lens}`;
+    el.animaticTimecode.textContent = `${formatTimecode(currentTotal)} / ${formatTimecode(totalDur)}`;
+    el.animaticActionText.textContent = shot.action || 'No action notes';
+    el.animaticImage.src = shot.imageData || '';
+
+    if (shot.dialogue && shot.dialogue.trim()) {
+      el.animaticSubtitleBox.textContent = shot.dialogue.trim();
+      el.animaticSubtitleBox.classList.remove('hidden');
+    } else {
+      el.animaticSubtitleBox.classList.add('hidden');
+    }
+
+    el.animaticProgressBar.style.width = `${totalDur > 0 ? Math.min(100, (currentTotal / totalDur) * 100) : 0}%`;
+    el.btnAnimPlayPause.textContent = animPlaying ? '⏸ Pause' : '▶ Play';
+  }
+
+  function animaticTick(ts) {
+    if (!animPlaying) return;
+    if (!animLastTs) animLastTs = ts;
+    animElapsedInShot += (ts - animLastTs) / 1000;
+    animLastTs = ts;
+
+    if (animElapsedInShot >= (parseFloat(state.shots[animIndex]?.duration) || 3)) {
+      animElapsedInShot = 0;
+      if (animIndex < state.shots.length - 1) animIndex++;
+      else {
+        animPlaying = false;
+        animIndex = 0;
+        renderAnimaticFrame();
+        return;
+      }
+    }
+    renderAnimaticFrame();
+    animRafId = requestAnimationFrame(animaticTick);
+  }
+
+  function toggleAnimaticPlay() {
+    animPlaying = !animPlaying;
+    if (animPlaying) {
+      animLastTs = 0;
+      animRafId = requestAnimationFrame(animaticTick);
+    } else {
+      cancelAnimationFrame(animRafId);
+    }
+    renderAnimaticFrame();
+  }
+
+  el.btnPlayAnimatic.addEventListener('click', () => {
+    if (!state.shots.length) return;
+    el.animaticTitle.textContent = `Animatic — ${state.projectTitle || 'Untitled'}`;
+    el.animaticSub.textContent = `Scene ${state.sceneNumber || '1'} • ${state.sceneSlug}`;
+    animIndex = 0;
+    animElapsedInShot = 0;
+    animPlaying = false;
+    el.animaticModal.classList.remove('hidden');
+    renderAnimaticFrame();
+    toggleAnimaticPlay();
+  });
+
+  function closeAnimaticModal() {
+    animPlaying = false;
+    cancelAnimationFrame(animRafId);
+    el.animaticModal.classList.add('hidden');
+  }
+
+  el.btnCloseAnimatic.addEventListener('click', closeAnimaticModal);
+  el.btnAnimPlayPause.addEventListener('click', toggleAnimaticPlay);
+  el.btnAnimPrev.addEventListener('click', () => {
+    animIndex = Math.max(0, animIndex - 1);
+    animElapsedInShot = 0;
+    renderAnimaticFrame();
+  });
+  el.btnAnimNext.addEventListener('click', () => {
+    animIndex = Math.min(state.shots.length - 1, animIndex + 1);
+    animElapsedInShot = 0;
+    renderAnimaticFrame();
+  });
+
+  // =========================================================================
+  // Topbar, JSON Import/Export & Shortcuts
+  // =========================================================================
+  [
+    [el.projectTitle, 'projectTitle'],
+    [el.sceneSlug, 'sceneSlug'],
+    [el.sceneNumber, 'sceneNumber'],
+    [el.directorName, 'director']
+  ].forEach(([input, key]) => {
+    input.addEventListener('input', () => {
+      state[key] = input.value;
+      updateSummaryBadges();
+      if (key === 'sceneSlug') renderGrid();
+      saveState();
+    });
+  });
+
+  el.visualStyleSelect.addEventListener('change', () => {
+    state.visualStyle = el.visualStyleSelect.value;
+    saveState();
+    renderGrid();
+  });
+
+  el.explainLangSelect.addEventListener('change', () => {
+    state.explainLanguage = el.explainLangSelect.value;
+    saveState();
+    renderGrid();
+    showToast(`Explanation language set to ${EXPLAIN_LANG_LABELS[state.explainLanguage]}`);
+  });
+
+  el.aspectRatioSelect.addEventListener('change', () => {
+    state.aspectRatio = el.aspectRatioSelect.value;
+    document.documentElement.style.setProperty('--aspect-ratio', state.aspectRatio);
+    updateSummaryBadges();
+    renderGrid();
+    saveState();
+  });
+
+  el.segBtns.forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.gridCols = Number(btn.dataset.cols);
+      syncHeaderInputs();
+      saveState();
+    });
+  });
+
+  function addNewShot() {
+    state.shots.push(createBlankShot());
+    saveState();
+    renderGrid();
+    showToast('Added new frame');
+  }
+
+  el.btnAddShotTop.addEventListener('click', addNewShot);
+  el.btnAddShotBottom.addEventListener('click', addNewShot);
+
+  el.btnExportMenu.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isOpen = !el.exportDropdown.classList.contains('hidden');
+    el.exportDropdown.classList.toggle('hidden', isOpen);
+    el.btnExportMenu.setAttribute('aria-expanded', String(!isOpen));
+  });
+  document.addEventListener('click', () => {
+    el.exportDropdown.classList.add('hidden');
+    el.btnExportMenu.setAttribute('aria-expanded', 'false');
+  });
+
+  el.btnExportJson.addEventListener('click', () => {
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(state.projectTitle || 'storyboard').toLowerCase().replace(/[^a-z0-9]+/g, '-')}-scene-${state.sceneNumber || '1'}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Project JSON downloaded');
+  });
+
+  el.btnImportJson.addEventListener('click', () => el.jsonFileInput.click());
+  el.jsonFileInput.addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(reader.result);
+        if (!parsed || !Array.isArray(parsed.shots)) throw new Error('Invalid JSON');
+        state = { ...state, ...parsed };
+        saveState();
+        syncHeaderInputs();
+        renderCharacterBar();
+        renderGrid();
+        showToast(`Imported ${state.shots.length} frames`);
+      } catch {
+        showToast('Invalid storyboard JSON file');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  });
+
+  el.btnClearBoard.addEventListener('click', () => {
+    if (!confirm('Reset the storyboard to a single blank frame?')) return;
+    state.shots = [createBlankShot()];
+    saveState();
+    renderGrid();
+    showToast('Storyboard reset');
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeSketchModal();
+      closeExpandModal();
+      closeCharacterModal();
+      closeApiModal();
+      closePdfModal();
+      closeAnimaticModal();
+    }
+  });
+
+  // =========================================================================
+  // Initialization
+  // =========================================================================
+  if (!loadState() || state.shots.length === 0) {
+    loadDefaultScene();
+  }
+  syncHeaderInputs();
+  renderCharacterBar();
+  renderGrid();
+  checkCliStatus();
+})();

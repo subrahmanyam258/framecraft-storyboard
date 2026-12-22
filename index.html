@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FrameCraft — AI Movie Scene Storyboard Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+Telugu:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Top Production Bar -->
+  <header class="topbar no-print">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <rect x="2" y="4" width="20" height="16" rx="2.5" stroke="currentColor" stroke-width="2"/>
+            <path d="M7 4V20M17 4V20M2 9H7M17 9H22M2 15H7M17 15H22" stroke="currentColor" stroke-width="1.6"/>
+          </svg>
+        </span>
+        <span class="brand-name">FrameCraft</span>
+      </div>
+
+      <div class="divider-v"></div>
+
+      <div class="project-inputs">
+        <input id="projectTitle" class="inline-title" type="text" value="MIDNIGHT RAIN" aria-label="Project Title" placeholder="Project Title" />
+        <span class="sep">/</span>
+        <input id="sceneSlug" class="inline-slug" type="text" value="INT. NEON DINER - NIGHT" aria-label="Scene Slugline" placeholder="INT. LOCATION - TIME" />
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div class="meta-pill" title="Total frames and estimated scene runtime">
+        <span id="shotCountBadge">0 frames</span>
+        <span class="dot">•</span>
+        <span id="totalDurationBadge">00:00</span>
+      </div>
+
+      <select id="aspectRatioSelect" class="control-select" aria-label="Aspect Ratio" title="Frame Aspect Ratio">
+        <option value="2.39">2.39:1 Scope</option>
+        <option value="1.85">1.85:1 Flat</option>
+        <option value="1.7778" selected>16:9 Widescreen</option>
+        <option value="1.3333">4:3 Academy</option>
+        <option value="0.5625">9:16 Vertical</option>
+      </select>
+
+      <div class="segmented" role="group" aria-label="Grid Columns">
+        <button class="seg-btn" data-cols="2" title="2 columns">2</button>
+        <button class="seg-btn active" data-cols="3" title="3 columns">3</button>
+        <button class="seg-btn" data-cols="4" title="4 columns">4</button>
+      </div>
+
+      <button id="btnExpandScene" class="btn btn-accent-soft" title="Expand a vague scene idea into detailed frames with Gemini">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.8L20 10.5l-5.1 3.7L16.8 20 12 16.4 7.2 20l1.9-5.8L4 10.5l6.1-1.7L12 3z"/></svg>
+        <span>Expand Scene Idea</span>
+      </button>
+
+      <button id="btnPlayAnimatic" class="btn btn-secondary" title="Play storyboard as a timed animatic">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
+        <span>Animatic</span>
+      </button>
+
+      <button id="btnExportPdfModal" class="btn btn-primary" title="Export frames as a frame-by-frame PDF">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><polyline points="9 15 12 18 15 15"/></svg>
+        <span>Export PDF</span>
+      </button>
+
+      <button id="btnApiSettings" class="btn btn-ghost api-status-btn" title="Configure Gemini CLI API Key & Model">
+        <span id="apiStatusDot" class="status-dot warn"></span>
+        <span>Gemini CLI</span>
+      </button>
+
+      <div class="dropdown">
+        <button id="btnExportMenu" class="btn btn-ghost" aria-haspopup="true" aria-expanded="false" title="More Project Actions">
+          <span>⋮</span>
+        </button>
+        <div id="exportDropdown" class="dropdown-menu hidden" role="menu">
+          <button id="btnExportJson" class="dropdown-item" role="menuitem">Download Project (.json)</button>
+          <button id="btnImportJson" class="dropdown-item" role="menuitem">Import Project (.json)</button>
+          <div class="dropdown-sep"></div>
+          <button id="btnClearBoard" class="dropdown-item danger" role="menuitem">Reset to Blank Scene</button>
+        </div>
+      </div>
+      <input id="jsonFileInput" type="file" accept="application/json,.json" class="hidden" />
+    </div>
+  </header>
+
+  <!-- Secondary Production Metadata & Style Strip -->
+  <section class="subbar no-print">
+    <div class="subbar-left">
+      <label class="field-inline">
+        <span>Scene #</span>
+        <input id="sceneNumber" type="text" value="14" maxlength="8" />
+      </label>
+      <label class="field-inline">
+        <span>Director</span>
+        <input id="directorName" type="text" value="A. Kurosawa" placeholder="Director name" />
+      </label>
+      <label class="field-inline">
+        <span>Visual Style</span>
+        <select id="visualStyleSelect" class="control-select compact">
+          <option value="Cinematic 35mm movie film still, dramatic lighting, shallow depth of field, rich film grain">Cinematic Film Still</option>
+          <option value="Hand-drawn noir charcoal and ink movie storyboard illustration, high contrast shadows, expressive linework">Noir Charcoal Storyboard</option>
+          <option value="Clean graphite pencil movie storyboard sketch on warm cream paper, dynamic perspective, director blocking">Pencil Storyboard Sketch</option>
+          <option value="Anamorphic sci-fi cinematography film still, volumetric fog, subtle lens flare, atmospheric lighting">Anamorphic Sci-Fi</option>
+          <option value="High-detail anime film keyframe background art, expressive cinematic lighting, Makoto Shinkai atmosphere">Anime Film Keyframe</option>
+        </select>
+      </label>
+      <label class="field-inline">
+        <span>Explanation Language</span>
+        <select id="explainLangSelect" class="control-select compact" title="Language used for frame explanations">
+          <option value="english" selected>English</option>
+          <option value="tinglish">Tinglish (Telugu in English)</option>
+          <option value="telugu">Telugu (తెలుగు)</option>
+        </select>
+      </label>
+    </div>
+    <div class="subbar-right">
+      <button id="btnAddShotTop" class="btn btn-secondary">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        <span>Add Frame</span>
+      </button>
+    </div>
+  </section>
+
+  <!-- Character Cast & Visual Reference Panel -->
+  <section class="cast-bar no-print" aria-label="Character Cast and Visual References">
+    <div class="cast-bar-header">
+      <div class="cast-bar-title">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <span>Character References</span>
+        <span id="castCountBadge" class="cast-badge">0</span>
+        <span class="cast-hint">Define how characters look &amp; upload reference images — toggle them on any frame to pass directly to Gemini</span>
+      </div>
+      <button id="btnAddCharacter" class="btn btn-accent-soft compact">+ Add Character</button>
+    </div>
+    <div id="characterList" class="character-list">
+      <!-- Character cards rendered by app.js -->
+    </div>
+  </section>
+
+  <!-- Frame Selection & Batch Generation Bar -->
+  <section class="selection-bar no-print" aria-label="Frame Selection Actions">
+    <div class="selection-left">
+      <button id="btnSelectAll" class="btn btn-ghost compact">☑ Select All</button>
+      <button id="btnDeselectAll" class="btn btn-ghost compact">☐ Clear</button>
+      <span id="selectionCountText" class="selection-count">0 of 0 frames selected</span>
+    </div>
+    <div class="selection-right">
+      <span id="batchProgressText" class="batch-progress hidden"></span>
+      <button id="btnCopySelectedPrompts" class="btn btn-secondary" title="Copy image &amp; explanation prompts for selected frames (in selection order)">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        <span>Copy Prompts</span>
+      </button>
+      <button id="btnExplainSelected" class="btn btn-accent-soft" title="Generate frame explanations for selected frames using Gemini text model">
+        <span>✎ Explain Selected</span>
+      </button>
+      <button id="btnGenerateSelected" class="btn btn-primary">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.8L20 10.5l-5.1 3.7L16.8 20 12 16.4 7.2 20l1.9-5.8L4 10.5l6.1-1.7L12 3z"/></svg>
+        <span id="btnGenerateSelectedLabel">Generate Images for Selected (0)</span>
+      </button>
+    </div>
+  </section>
+
+  <!-- Dedicated Print-Only Selection-Order Frame-by-Frame PDF Container -->
+  <section id="pdfExportRoot" class="pdf-export-root print-only" aria-label="PDF Export Preview"></section>
+
+  <!-- Main Storyboard Workspace -->
+  <main class="workspace no-print">
+    <div id="storyboardGrid" class="storyboard-grid cols-3">
+      <!-- Shot cards rendered by app.js -->
+    </div>
+
+    <div class="add-shot-footer no-print">
+      <button id="btnAddShotBottom" class="btn-add-large">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        <span>Add New Scene Frame</span>
+      </button>
+    </div>
+  </main>
+
+  <!-- =========================================================
+       MODAL 1: EXPAND VAGUE SCENE IDEA (GEMINI CLI)
+  ========================================================== -->
+  <div id="expandModal" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true" aria-labelledby="expandModalTitle">
+    <div class="modal script-modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="expandModalTitle">Expand Vague Scene Idea with Gemini</h2>
+          <p class="modal-subtitle">Enter a rough or vague movie scene idea. Gemini will expand it into cinematic frames, camera specs, character assignments, and per-frame image prompts.</p>
+        </div>
+        <button id="btnCloseExpandModal" class="btn-icon" aria-label="Close">✕</button>
+      </div>
+
+      <div class="script-body">
+        <div class="presets-row">
+          <span class="presets-label">Try a vague idea:</span>
+          <button class="preset-chip" data-vague="Two former spies meet in a rain-soaked neon diner at midnight. One slides a silver lighter and a hidden photograph across the booth before a stranger walks in from the storm.">Noir Diner Spy Meet</button>
+          <button class="preset-chip" data-vague="An astronaut races through a failing space station corridor with flashing red lights trying to slam the airlock override before decompression.">Sci-Fi Airlock Breach</button>
+          <button class="preset-chip" data-vague="A tense rooftop foot chase at dusk where a courier has to leap across a neon alley gap to escape a pursuer.">Rooftop Dusk Chase</button>
+        </div>
+
+        <label class="field-stack">
+          <span>Your Scene Idea (can be vague, 1-2 sentences, or rough beats)</span>
+          <textarea id="vagueSceneInput" rows="5" placeholder="e.g. A detective enters an empty flooded theater looking for a missing violinist, hears a single violin note from the balcony, and turns to see a shadowy figure..."></textarea>
+        </label>
+
+        <div class="expand-grid-2">
+          <label class="field-stack">
+            <span>Number of Frames to Generate</span>
+            <select id="expandFrameCount" class="control-select">
+              <option value="4">4 Frames (Quick Sequence)</option>
+              <option value="6" selected>6 Frames (Standard Scene)</option>
+              <option value="8">8 Frames (Detailed Scene)</option>
+              <option value="10">10 Frames (Extended Sequence)</option>
+            </select>
+          </label>
+          <label class="field-stack">
+            <span>Board Action</span>
+            <select id="expandReplaceMode" class="control-select">
+              <option value="replace" selected>Replace current scene frames</option>
+              <option value="append">Append frames to current scene</option>
+            </select>
+          </label>
+        </div>
+
+        <div id="expandCastPreview" class="expand-cast-note"></div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btnCancelExpand" class="btn btn-ghost">Cancel</button>
+        <button id="btnRunExpandQuick" class="btn btn-secondary" title="Split lines locally without calling Gemini">Quick Local Split</button>
+        <button id="btnRunExpandGemini" class="btn btn-primary">
+          <span id="expandBtnLabel">✨ Expand with Gemini</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       MODAL 2: CHARACTER EDITOR (APPEARANCE + REFERENCE IMAGE)
+  ========================================================== -->
+  <div id="characterModal" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true" aria-labelledby="characterModalTitle">
+    <div class="modal char-modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="characterModalTitle">Character Reference</h2>
+          <p class="modal-subtitle">Describe how this character looks and attach or generate a visual reference image to keep them consistent across frames.</p>
+        </div>
+        <button id="btnCloseCharModal" class="btn-icon" aria-label="Close">✕</button>
+      </div>
+
+      <div class="script-body">
+        <div class="char-editor-layout">
+          <div class="char-ref-col">
+            <div id="charRefPreview" class="char-ref-preview">
+              <span>No Reference Image</span>
+            </div>
+            <div class="char-ref-actions">
+              <button id="btnUploadCharImg" class="btn btn-secondary compact">Upload Photo</button>
+              <button id="btnGenCharImg" class="btn btn-accent-soft compact">✨ Generate Portrait</button>
+              <button id="btnClearCharImg" class="btn btn-ghost compact danger-text">Remove</button>
+              <input id="charImgInput" type="file" accept="image/*" class="hidden" />
+            </div>
+          </div>
+
+          <div class="char-fields-col">
+            <label class="field-stack">
+              <span>Character Name</span>
+              <input id="charNameInput" type="text" placeholder="e.g. Maya" />
+            </label>
+            <label class="field-stack">
+              <span>Visual Appearance &amp; Wardrobe (passed into frame prompts)</span>
+              <textarea id="charDescInput" rows="5" placeholder="e.g. Late-20s South Asian woman, sharp chin-length black bob haircut, rain-dampened olive trench coat, dark turtleneck, tired hazel eyes, silver ring on left hand"></textarea>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btnDeleteChar" class="btn btn-ghost danger-text hidden" style="margin-right:auto">Delete Character</button>
+        <button id="btnCancelChar" class="btn btn-ghost">Cancel</button>
+        <button id="btnSaveChar" class="btn btn-primary">Save Character</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       MODAL 3: GEMINI CLI SETTINGS & API KEY
+  ========================================================== -->
+  <div id="apiModal" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true" aria-labelledby="apiModalTitle">
+    <div class="modal api-modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="apiModalTitle">Gemini CLI Configuration</h2>
+          <p class="modal-subtitle">FrameCraft calls your local <code>gemini-api</code> CLI for scene expansion and image generation.</p>
+        </div>
+        <button id="btnCloseApiModal" class="btn-icon" aria-label="Close">✕</button>
+      </div>
+
+      <div class="script-body">
+        <div id="cliStatusBox" class="cli-status-box">Checking local server &amp; gemini-api CLI...</div>
+
+        <label class="field-stack">
+          <span>Gemini API Key (stored locally in your browser &amp; sent to local server)</span>
+          <input id="geminiApiKeyInput" type="password" placeholder="AIza... (leave blank if already configured via gemini-api configure or GEMINI_API_KEY)" autocomplete="off" />
+        </label>
+
+        <label class="field-stack">
+          <span>Image Generation Model (<code>gemini-api image -m</code>)</span>
+          <select id="geminiImageModelSelect" class="control-select">
+            <option value="gemini-nano-banana-3">gemini-nano-banana-3 (Recommended, highest quality)</option>
+            <option value="gemini-nano-banana-2.1">gemini-nano-banana-2.1 (Fast &amp; consistent)</option>
+            <option value="gemini-3.1-flash-lite-image">gemini-3.1-flash-lite-image (Fast draft boards)</option>
+            <option value="gemini-3-pro-image">gemini-3-pro-image (Pro)</option>
+          </select>
+        </label>
+
+        <label class="field-stack">
+          <span>Text Model for Frame Explanations &amp; Scene Expansion (<code>gemini-api generate -m</code>)</span>
+          <select id="geminiTextModelSelect" class="control-select">
+            <option value="gemini-4-hydrogen">gemini-4-hydrogen (Recommended, fast &amp; strong multilingual)</option>
+            <option value="gemini-4-neon">gemini-4-neon (Frontier intelligence)</option>
+            <option value="gemini-4-carbon">gemini-4-carbon (Deep reasoning)</option>
+            <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (High throughput)</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btnCancelApi" class="btn btn-ghost">Close</button>
+        <button id="btnSaveApi" class="btn btn-primary">Save &amp; Verify</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       MODAL 4: FRAME-BY-FRAME PDF EXPORT OPTIONS
+  ========================================================== -->
+  <div id="pdfModal" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true" aria-labelledby="pdfModalTitle">
+    <div class="modal api-modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="pdfModalTitle">Export Scene as Frame-by-Frame PDF</h2>
+          <p class="modal-subtitle">Choose which frames to include and how each page is laid out before saving to PDF.</p>
+        </div>
+        <button id="btnClosePdfModal" class="btn-icon" aria-label="Close">✕</button>
+      </div>
+
+      <div class="script-body">
+        <label class="field-stack">
+          <span>Frames to Export</span>
+          <select id="pdfScopeSelect" class="control-select">
+            <option value="selected" selected>Selected Frames (in exact selection order #1, #2, #3...)</option>
+            <option value="all">All Frames in Scene (grid order)</option>
+          </select>
+        </label>
+
+        <label class="field-stack">
+          <span>PDF Page Layout</span>
+          <select id="pdfLayoutSelect" class="control-select">
+            <option value="frame-by-frame" selected>Frame-by-Frame (1 Large Frame + Explanation per Page)</option>
+            <option value="sheet">Storyboard Sheet (2 Frames + Explanations per Page)</option>
+          </select>
+        </label>
+
+        <label class="checkbox-label">
+          <input id="chkPdfIncludeDetails" type="checkbox" checked />
+          <span>Include camera / filter details (Size, Angle, Move, Lens, Cast, Duration)</span>
+        </label>
+
+        <label class="checkbox-label">
+          <input id="chkPdfIncludeExplanation" type="checkbox" checked />
+          <span>Include frame explanation / narration</span>
+        </label>
+
+        <label class="checkbox-label">
+          <input id="chkPdfIncludeDialogue" type="checkbox" checked />
+          <span>Include dialogue / audio captions</span>
+        </label>
+
+        <label class="checkbox-label">
+          <input id="chkPdfIncludePrompt" type="checkbox" />
+          <span>Include raw image generation prompt under each frame</span>
+        </label>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btnCancelPdf" class="btn btn-ghost">Cancel</button>
+        <button id="btnConfirmPdfExport" class="btn btn-primary">Export / Save PDF</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       MODAL 5: INTERACTIVE SKETCH / ANNOTATE FRAME EDITOR
+  ========================================================== -->
+  <div id="sketchModal" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true" aria-labelledby="sketchModalTitle">
+    <div class="modal sketch-modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="sketchModalTitle">Frame Sketcher — Frame 01</h2>
+          <p id="sketchModalSub" class="modal-subtitle">Sketch blocking, annotate camera arrows over generated images, or upload custom art.</p>
+        </div>
+        <div class="modal-header-actions">
+          <button id="btnCancelSketch" class="btn btn-ghost">Cancel</button>
+          <button id="btnSaveSketch" class="btn btn-primary">Save Frame</button>
+        </div>
+      </div>
+
+      <div class="sketch-toolbar">
+        <div class="tool-group" aria-label="Drawing Tools">
+          <button class="tool-btn active" data-tool="pen" title="Pencil / Ink (P)"><span>Pen</span></button>
+          <button class="tool-btn" data-tool="marker" title="Shading Marker (M)"><span>Shade</span></button>
+          <button class="tool-btn" data-tool="line" title="Straight Line (L)"><span>Line</span></button>
+          <button class="tool-btn" data-tool="arrow" title="Camera / Motion Arrow (A)"><span>Arrow</span></button>
+          <button class="tool-btn" data-tool="rect" title="Rectangle (R)"><span>Box</span></button>
+          <button class="tool-btn" data-tool="ellipse" title="Oval (O)"><span>Oval</span></button>
+          <button class="tool-btn" data-tool="eraser" title="Eraser (E)"><span>Erase</span></button>
+        </div>
+
+        <div class="divider-v"></div>
+
+        <div class="tool-group colors-group" aria-label="Colors">
+          <button class="color-swatch active" data-color="#14161a" style="--swatch:#14161a" title="Ink Black"></button>
+          <button class="color-swatch" data-color="#525866" style="--swatch:#525866" title="Graphite"></button>
+          <button class="color-swatch" data-color="#f8fafc" style="--swatch:#f8fafc" title="White Highlight"></button>
+          <button class="color-swatch" data-color="#e5484d" style="--swatch:#e5484d" title="Camera Move Red"></button>
+          <button class="color-swatch" data-color="#3b82f6" style="--swatch:#3b82f6" title="Subject Motion Blue"></button>
+          <button class="color-swatch" data-color="#e5a93b" style="--swatch:#e5a93b" title="Key Light Amber"></button>
+        </div>
+
+        <div class="divider-v"></div>
+
+        <label class="slider-control" title="Brush Size">
+          <span>Size</span>
+          <input id="brushSize" type="range" min="1" max="28" value="4" />
+          <span id="brushSizeVal" class="mono">4px</span>
+        </label>
+
+        <div class="divider-v"></div>
+
+        <div class="tool-group" aria-label="Canvas Utilities">
+          <select id="paperToneSelect" class="control-select compact" title="Canvas Background Tone">
+            <option value="#f6f3eb">Warm Paper</option>
+            <option value="#ffffff">Pure White</option>
+            <option value="#1c2028">Dark Noir</option>
+          </select>
+          <button id="btnToggleGuides" class="btn btn-ghost compact active">3rds Grid</button>
+          <button id="btnUploadFrameImg" class="btn btn-ghost compact">Upload Image</button>
+          <input id="frameImgInput" type="file" accept="image/*" class="hidden" />
+          <button id="btnUndo" class="btn btn-ghost compact">Undo</button>
+          <button id="btnRedo" class="btn btn-ghost compact">Redo</button>
+          <button id="btnClearCanvas" class="btn btn-ghost compact danger-text">Clear</button>
+        </div>
+      </div>
+
+      <div class="sketch-stage-wrap">
+        <div class="sketch-stamps-bar">
+          <span class="stamps-label">Quick Blocking Stamps:</span>
+          <button class="stamp-btn" data-stamp="horizon">Horizon &amp; Grid</button>
+          <button class="stamp-btn" data-stamp="person-center">Figure (Center)</button>
+          <button class="stamp-btn" data-stamp="two-shot">Two-Shot</button>
+          <button class="stamp-btn" data-stamp="closeup">Close-Up Bust</button>
+          <button class="stamp-btn" data-stamp="ots">Over-the-Shoulder</button>
+          <button class="stamp-btn" data-stamp="pan-right">Pan Right →</button>
+          <button class="stamp-btn" data-stamp="zoom-in">Dolly / Zoom In</button>
+        </div>
+
+        <div id="sketchCanvasContainer" class="sketch-canvas-container">
+          <canvas id="sketchCanvas" width="960" height="540"></canvas>
+          <canvas id="sketchPreviewCanvas" width="960" height="540"></canvas>
+          <div id="guidesOverlay" class="guides-overlay">
+            <div class="guide-v v1"></div>
+            <div class="guide-v v2"></div>
+            <div class="guide-h h1"></div>
+            <div class="guide-h h2"></div>
+            <div class="guide-safe"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       MODAL 6: ANIMATIC THEATER PLAYER
+  ========================================================== -->
+  <div id="animaticModal" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true" aria-labelledby="animaticTitle">
+    <div class="modal animatic-modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="animaticTitle">Animatic Preview</h2>
+          <p id="animaticSub" class="modal-subtitle">Real-time timed playback of your scene</p>
+        </div>
+        <button id="btnCloseAnimatic" class="btn-icon" aria-label="Close">✕</button>
+      </div>
+
+      <div class="animatic-stage">
+        <div id="animaticViewport" class="animatic-viewport">
+          <img id="animaticImage" alt="Current Storyboard Frame" />
+          <div class="animatic-hud-top">
+            <span id="animaticShotTag" class="hud-badge">FRAME 01</span>
+            <span id="animaticCameraTag" class="hud-badge muted">WS • Eye Level • Static • 24mm</span>
+            <span id="animaticTimecode" class="hud-badge mono">00:00.0 / 00:00.0</span>
+          </div>
+          <div id="animaticSubtitleBox" class="animatic-subtitle hidden"></div>
+        </div>
+      </div>
+
+      <div class="animatic-controls">
+        <div class="animatic-progress-wrap">
+          <div id="animaticProgressBar" class="animatic-progress-bar"></div>
+        </div>
+        <div class="animatic-buttons">
+          <button id="btnAnimPrev" class="btn btn-ghost">⏮ Prev</button>
+          <button id="btnAnimPlayPause" class="btn btn-primary">▶ Play</button>
+          <button id="btnAnimNext" class="btn btn-ghost">Next ⏭</button>
+          <div class="animatic-action-preview" id="animaticActionText"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

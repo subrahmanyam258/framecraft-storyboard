@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: framecraft-storyboard-studio
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: BIND_ADDRESS
+        value: 0.0.0.0
