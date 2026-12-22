@@ -26,7 +26,71 @@ ROOT_DIR = File.expand_path(__dir__)
 GENERATED_DIR = File.join(ROOT_DIR, 'generated')
 GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions'
 
+# Paid Standard tier rates in USD per 1,000,000 tokens
+MODEL_PRICING = {
+  'gemini-4-hydrogen'           => { input: 1.50, output: 7.50,  image_output: 7.50 },
+  'gemini-4-neon'               => { input: 3.00, output: 15.00, image_output: 15.00 },
+  'gemini-4-carbon'             => { input: 4.00, output: 20.00, image_output: 20.00 },
+  'gemini-3.5-flash-lite'       => { input: 0.30, output: 2.50,  image_output: 2.50 },
+  'gemini-nano-banana-3'        => { input: 1.50, output: 7.50,  image_output: 30.00 },
+  'gemini-nano-banana-2.1'      => { input: 1.50, output: 7.50,  image_output: 30.00 },
+  'gemini-3.1-flash-lite-image' => { input: 0.25, output: 1.50,  image_output: 30.00 },
+  'gemini-3-pro-image'          => { input: 2.00, output: 12.00, image_output: 120.00 }
+}.freeze
+
+DEFAULT_PRICING = { input: 1.50, output: 7.50, image_output: 30.00 }.freeze
+
 FileUtils.mkdir_p(GENERATED_DIR)
+
+def extract_usage(interaction, model, is_image_request: false)
+  u = interaction.is_a?(Hash) && interaction['usage'].is_a?(Hash) ? interaction['usage'] : {}
+
+  input_tokens = (u['total_input_tokens'] || u['input_tokens'] || 0).to_i
+  raw_output_tokens = (u['total_output_tokens'] || u['output_tokens'] || 0).to_i
+  thought_tokens = (u['total_thought_tokens'] || u['thought_tokens'] || 0).to_i
+
+  image_output_tokens = 0
+  text_output_tokens = 0
+  by_modality = u['output_tokens_by_modality']
+
+  if by_modality.is_a?(Array) && !by_modality.empty?
+    by_modality.each do |entry|
+      next unless entry.is_a?(Hash)
+
+      tokens = (entry['tokens'] || 0).to_i
+      if entry['modality'].to_s.downcase == 'image'
+        image_output_tokens += tokens
+      else
+        text_output_tokens += tokens
+      end
+    end
+  elsif is_image_request
+    image_output_tokens = raw_output_tokens
+  else
+    text_output_tokens = raw_output_tokens
+  end
+
+  output_tokens = raw_output_tokens + thought_tokens
+  total_tokens = (u['total_tokens'] || (input_tokens + output_tokens)).to_i
+  total_tokens = input_tokens + output_tokens if total_tokens < input_tokens + output_tokens
+
+  rates = MODEL_PRICING[model] || DEFAULT_PRICING
+  input_cost = (input_tokens / 1_000_000.0) * rates[:input]
+  text_out_cost = ((text_output_tokens + thought_tokens) / 1_000_000.0) * rates[:output]
+  image_out_cost = (image_output_tokens / 1_000_000.0) * rates[:image_output]
+  cost_usd = (input_cost + text_out_cost + image_out_cost).round(8)
+
+  {
+    model: model,
+    inputTokens: input_tokens,
+    outputTokens: output_tokens,
+    textOutputTokens: text_output_tokens,
+    imageOutputTokens: image_output_tokens,
+    thoughtTokens: thought_tokens,
+    totalTokens: total_tokens,
+    costUsd: cost_usd
+  }
+end
 
 def resolve_api_key(req)
   header_key = req['X-Gemini-Api-Key'].to_s.strip
@@ -321,18 +385,23 @@ server.mount_proc '/api/expand' do |req, res|
   }
 
   interaction, err_msg, status_code = call_gemini_interactions(api_key, payload)
-  next json_response(res, status_code, { error: err_msg }) if err_msg
+  next json_response(res, status_code, { error: err_msg, model: text_model }) if err_msg
 
+  usage = extract_usage(interaction, text_model, is_image_request: false)
   raw_text = extract_text_from_interaction(interaction)
   cleaned = raw_text.strip.sub(/\A```(?:json)?\s*/i, '').sub(/\s*```\z/, '')
 
   begin
     parsed = JSON.parse(cleaned)
+    parsed['model'] = text_model
+    parsed['usage'] = usage
     json_response(res, 200, parsed)
   rescue JSON::ParserError => e
     json_response(res, 502, {
       error: "Failed to parse Gemini JSON output: #{e.message}",
-      raw: raw_text[0, 1500]
+      raw: raw_text[0, 1500],
+      model: text_model,
+      usage: usage
     })
   end
 end
@@ -372,16 +441,22 @@ server.mount_proc '/api/explain-frame' do |req, res|
   }
 
   interaction, err_msg, status_code = call_gemini_interactions(api_key, payload)
-  next json_response(res, status_code, { error: err_msg }) if err_msg
+  next json_response(res, status_code, { error: err_msg, model: text_model }) if err_msg
 
+  usage = extract_usage(interaction, text_model, is_image_request: false)
   explanation = extract_text_from_interaction(interaction).strip
   if explanation.empty?
-    next json_response(res, 502, { error: 'Gemini returned an empty explanation.' })
+    next json_response(res, 502, {
+      error: 'Gemini returned an empty explanation.',
+      model: text_model,
+      usage: usage
+    })
   end
 
   json_response(res, 200, {
     explanation: explanation,
-    model: text_model
+    model: text_model,
+    usage: usage
   })
 end
 
@@ -434,13 +509,18 @@ server.mount_proc '/api/generate-image' do |req, res|
   }
 
   interaction, err_msg, status_code = call_gemini_interactions(api_key, payload)
-  next json_response(res, status_code, { error: err_msg }) if err_msg
+  next json_response(res, status_code, { error: err_msg, model: model }) if err_msg
 
+  usage = extract_usage(interaction, model, is_image_request: true)
   image_hash = extract_image_from_interaction(interaction)
   unless image_hash
     text_fallback = extract_text_from_interaction(interaction).strip
     detail = text_fallback.empty? ? 'No image returned by Gemini API.' : "Gemini returned text instead of an image: #{text_fallback[0, 300]}"
-    next json_response(res, 502, { error: detail })
+    next json_response(res, 502, {
+      error: detail,
+      model: model,
+      usage: usage
+    })
   end
 
   saved = save_generated_image('frame', image_hash)
@@ -450,7 +530,8 @@ server.mount_proc '/api/generate-image' do |req, res|
     dataUrl: saved[:dataUrl],
     model: model,
     aspectRatio: aspect_ratio,
-    attachedReferences: attached_refs
+    attachedReferences: attached_refs,
+    usage: usage
   })
 end
 
@@ -496,18 +577,25 @@ server.mount_proc '/api/generate-character' do |req, res|
   }
 
   interaction, err_msg, status_code = call_gemini_interactions(api_key, payload)
-  next json_response(res, status_code, { error: err_msg }) if err_msg
+  next json_response(res, status_code, { error: err_msg, model: model }) if err_msg
 
+  usage = extract_usage(interaction, model, is_image_request: true)
   image_hash = extract_image_from_interaction(interaction)
   unless image_hash
-    next json_response(res, 502, { error: 'Character reference image was not returned by Gemini API.' })
+    next json_response(res, 502, {
+      error: 'Character reference image was not returned by Gemini API.',
+      model: model,
+      usage: usage
+    })
   end
 
   saved = save_generated_image('char', image_hash)
 
   json_response(res, 200, {
     imageUrl: saved[:imageUrl],
-    dataUrl: saved[:dataUrl]
+    dataUrl: saved[:dataUrl],
+    model: model,
+    usage: usage
   })
 end
 
