@@ -39,6 +39,14 @@
         <span id="totalDurationBadge">00:00</span>
       </div>
 
+      <button id="btnUsageStats" class="usage-pill" type="button" title="Cumulative Gemini tokens &amp; estimated cost (includes retries) — click for breakdown">
+        <span class="usage-metric">In <strong id="usageInputBadge">0</strong></span>
+        <span class="dot">•</span>
+        <span class="usage-metric">Out <strong id="usageOutputBadge">0</strong></span>
+        <span class="dot">•</span>
+        <strong id="usageCostBadge" class="usage-cost">$0.0000</strong>
+      </button>
+
       <select id="aspectRatioSelect" class="control-select" aria-label="Aspect Ratio" title="Frame Aspect Ratio">
         <option value="2.39">2.39:1 Scope</option>
         <option value="1.85">1.85:1 Flat</option>
@@ -71,6 +79,11 @@
       <button id="btnApiSettings" class="btn btn-ghost api-status-btn" title="Configure Gemini API Key & Model">
         <span id="apiStatusDot" class="status-dot warn"></span>
         <span>Gemini API</span>
+      </button>
+
+      <button id="btnFeatureTour" class="btn btn-ghost" title="Interactive Feature Preview — explore every tool in FrameCraft">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        <span>Tour</span>
       </button>
 
       <div class="dropdown">
@@ -523,6 +536,104 @@
       </div>
     </div>
   </div>
+
+  <!-- =========================================================
+       MODAL 7: TOKEN USAGE & COST BREAKDOWN
+  ========================================================== -->
+  <div id="usageModal" class="modal-backdrop hidden no-print" role="dialog" aria-modal="true" aria-labelledby="usageModalTitle">
+    <div class="modal usage-modal">
+      <div class="modal-header">
+        <div>
+          <h2 id="usageModalTitle">Token Usage &amp; Estimated Cost</h2>
+          <p class="modal-subtitle">Cumulative totals across all Gemini calls, regenerations, and retries (saved in your browser).</p>
+        </div>
+        <button id="btnCloseUsageModal" class="btn-icon" aria-label="Close">✕</button>
+      </div>
+
+      <div class="script-body">
+        <div class="usage-summary-grid">
+          <div class="usage-stat-card">
+            <span class="usage-stat-label">Input Tokens</span>
+            <span id="usageTotalInput" class="usage-stat-value">0</span>
+            <span class="usage-stat-sub">Prompts &amp; refs</span>
+          </div>
+          <div class="usage-stat-card">
+            <span class="usage-stat-label">Output Tokens</span>
+            <span id="usageTotalOutput" class="usage-stat-value">0</span>
+            <span id="usageOutputSub" class="usage-stat-sub">Text, thinking &amp; image</span>
+          </div>
+          <div class="usage-stat-card">
+            <span class="usage-stat-label">API Calls</span>
+            <span id="usageTotalCalls" class="usage-stat-value">0</span>
+            <span id="usageCallsSub" class="usage-stat-sub">Includes retries</span>
+          </div>
+          <div class="usage-stat-card highlight">
+            <span class="usage-stat-label">Estimated Cost</span>
+            <span id="usageTotalCost" class="usage-stat-value">$0.0000</span>
+            <span id="usageTotalTokensSub" class="usage-stat-sub">0 total tokens</span>
+          </div>
+        </div>
+
+        <div class="usage-section">
+          <h3 class="usage-section-title">Breakdown by Model</h3>
+          <div class="usage-table-wrap">
+            <table class="usage-table">
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th class="num">Calls</th>
+                  <th class="num">Input</th>
+                  <th class="num">Output</th>
+                  <th class="num">Est. Cost</th>
+                </tr>
+              </thead>
+              <tbody id="usageModelTableBody">
+                <tr><td colspan="5" class="usage-empty">No API calls recorded yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="usage-section">
+          <h3 class="usage-section-title">Recent Calls &amp; Retries</h3>
+          <div id="usageHistoryList" class="usage-history-list">
+            <div class="usage-empty">No API calls recorded yet.</div>
+          </div>
+        </div>
+
+        <p class="usage-rate-note">
+          Estimated using Gemini API Standard Paid Tier rates per 1M tokens (including thinking tokens at text output rate and image output tokens at image rate).
+        </p>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btnResetUsage" class="btn btn-ghost danger" type="button">Reset Counter</button>
+        <button id="btnDoneUsage" class="btn btn-primary" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       FEATURE PREVIEW / INTERACTIVE GUIDED TOUR
+  ========================================================== -->
+  <div id="tourBackdrop" class="tour-backdrop hidden no-print" aria-hidden="true"></div>
+  <aside id="tourDock" class="tour-dock hidden no-print" role="dialog" aria-modal="false" aria-labelledby="tourTitle">
+    <div class="tour-dock-header">
+      <span id="tourStepBadge" class="tour-step-badge">Feature 1 of 7</span>
+      <button id="btnCloseTour" class="btn-icon" type="button" aria-label="Close Preview Tour">✕</button>
+    </div>
+    <div id="tourChips" class="tour-chips"></div>
+    <h3 id="tourTitle" class="tour-title"></h3>
+    <p id="tourDesc" class="tour-desc"></p>
+    <div id="tourTip" class="tour-tip"></div>
+    <div class="tour-footer">
+      <button id="btnTourPrev" class="btn btn-ghost" type="button">← Previous</button>
+      <div class="tour-nav-btns">
+        <button id="btnTourSkip" class="btn btn-ghost" type="button">Exit Preview</button>
+        <button id="btnTourNext" class="btn btn-primary" type="button">Next →</button>
+      </div>
+    </div>
+  </aside>
 
   <!-- Toast Notification -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>

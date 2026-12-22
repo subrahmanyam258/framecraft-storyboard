@@ -220,6 +220,25 @@
     btnAnimPlayPause: document.getElementById('btnAnimPlayPause'),
     btnAnimNext: document.getElementById('btnAnimNext'),
 
+    // Usage & Cost Counter
+    btnUsageStats: document.getElementById('btnUsageStats'),
+    usageInputBadge: document.getElementById('usageInputBadge'),
+    usageOutputBadge: document.getElementById('usageOutputBadge'),
+    usageCostBadge: document.getElementById('usageCostBadge'),
+    usageModal: document.getElementById('usageModal'),
+    btnCloseUsageModal: document.getElementById('btnCloseUsageModal'),
+    btnDoneUsage: document.getElementById('btnDoneUsage'),
+    btnResetUsage: document.getElementById('btnResetUsage'),
+    usageTotalInput: document.getElementById('usageTotalInput'),
+    usageTotalOutput: document.getElementById('usageTotalOutput'),
+    usageOutputSub: document.getElementById('usageOutputSub'),
+    usageTotalCalls: document.getElementById('usageTotalCalls'),
+    usageCallsSub: document.getElementById('usageCallsSub'),
+    usageTotalCost: document.getElementById('usageTotalCost'),
+    usageTotalTokensSub: document.getElementById('usageTotalTokensSub'),
+    usageModelTableBody: document.getElementById('usageModelTableBody'),
+    usageHistoryList: document.getElementById('usageHistoryList'),
+
     toast: document.getElementById('toast')
   };
 
@@ -282,6 +301,228 @@
     const key = getApiKey();
     if (key) headers['X-Gemini-Api-Key'] = key;
     return headers;
+  }
+
+  // =========================================================================
+  // Cumulative Token & Cost Tracker (persisted across calls & retries)
+  // =========================================================================
+  const USAGE_STORAGE = 'framecraft_usage_v1';
+  const MODEL_PRICING = {
+    'gemini-4-hydrogen':           { input: 1.50, output: 7.50,  imageOutput: 7.50 },
+    'gemini-4-neon':               { input: 3.00, output: 15.00, imageOutput: 15.00 },
+    'gemini-4-carbon':             { input: 4.00, output: 20.00, imageOutput: 20.00 },
+    'gemini-3.5-flash-lite':       { input: 0.30, output: 2.50,  imageOutput: 2.50 },
+    'gemini-nano-banana-3':        { input: 1.50, output: 7.50,  imageOutput: 30.00 },
+    'gemini-nano-banana-2.1':      { input: 1.50, output: 7.50,  imageOutput: 30.00 },
+    'gemini-3.1-flash-lite-image': { input: 0.25, output: 1.50,  imageOutput: 30.00 },
+    'gemini-3-pro-image':          { input: 2.00, output: 12.00, imageOutput: 120.00 }
+  };
+
+  function createEmptyUsageState() {
+    return {
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalThoughtTokens: 0,
+      totalImageOutputTokens: 0,
+      totalTokens: 0,
+      totalCostUsd: 0,
+      totalCalls: 0,
+      failedCalls: 0,
+      byModel: {},
+      history: []
+    };
+  }
+
+  let usageState = loadUsageState();
+
+  function loadUsageState() {
+    try {
+      const raw = localStorage.getItem(USAGE_STORAGE);
+      if (!raw) return createEmptyUsageState();
+      const parsed = JSON.parse(raw);
+      return { ...createEmptyUsageState(), ...parsed, byModel: parsed.byModel || {}, history: Array.isArray(parsed.history) ? parsed.history : [] };
+    } catch {
+      return createEmptyUsageState();
+    }
+  }
+
+  function saveUsageState() {
+    try {
+      localStorage.setItem(USAGE_STORAGE, JSON.stringify(usageState));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  function formatCompactTokens(n) {
+    const num = Math.max(0, Math.round(Number(n) || 0));
+    if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
+    if (num >= 10_000) return `${(num / 1_000).toFixed(1)}K`;
+    if (num >= 1_000) return `${(num / 1_000).toFixed(2)}K`;
+    return num.toLocaleString();
+  }
+
+  function formatUsd(cost) {
+    const val = Math.max(0, Number(cost) || 0);
+    if (val >= 1) return `$${val.toFixed(3)}`;
+    return `$${val.toFixed(4)}`;
+  }
+
+  function computeFallbackCost(model, inputTokens, outputTokens, thoughtTokens, imageOutputTokens) {
+    const rates = MODEL_PRICING[model] || { input: 1.50, output: 7.50, imageOutput: 30.00 };
+    const textOut = Math.max(0, outputTokens - imageOutputTokens);
+    return (
+      (inputTokens / 1_000_000) * rates.input +
+      (textOut / 1_000_000) * rates.output +
+      (imageOutputTokens / 1_000_000) * rates.imageOutput
+    );
+  }
+
+  function recordUsage(action, fallbackModel, usageObj, ok, errorMsg = '') {
+    const model = (usageObj && usageObj.model) || fallbackModel || 'unknown';
+    const inputTokens = Math.max(0, Number(usageObj?.inputTokens) || 0);
+    const outputTokens = Math.max(0, Number(usageObj?.outputTokens) || 0);
+    const thoughtTokens = Math.max(0, Number(usageObj?.thoughtTokens) || 0);
+    const imageOutputTokens = Math.max(0, Number(usageObj?.imageOutputTokens) || 0);
+    const totalTokens = Math.max(inputTokens + outputTokens, Number(usageObj?.totalTokens) || 0);
+    const costUsd = typeof usageObj?.costUsd === 'number'
+      ? Math.max(0, usageObj.costUsd)
+      : computeFallbackCost(model, inputTokens, outputTokens, thoughtTokens, imageOutputTokens);
+
+    usageState.totalCalls += 1;
+    if (!ok) usageState.failedCalls += 1;
+    usageState.totalInputTokens += inputTokens;
+    usageState.totalOutputTokens += outputTokens;
+    usageState.totalThoughtTokens += thoughtTokens;
+    usageState.totalImageOutputTokens += imageOutputTokens;
+    usageState.totalTokens += totalTokens;
+    usageState.totalCostUsd += costUsd;
+
+    if (!usageState.byModel[model]) {
+      usageState.byModel[model] = {
+        calls: 0,
+        failedCalls: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        thoughtTokens: 0,
+        imageOutputTokens: 0,
+        costUsd: 0
+      };
+    }
+    const m = usageState.byModel[model];
+    m.calls += 1;
+    if (!ok) m.failedCalls += 1;
+    m.inputTokens += inputTokens;
+    m.outputTokens += outputTokens;
+    m.thoughtTokens += thoughtTokens;
+    m.imageOutputTokens += imageOutputTokens;
+    m.costUsd += costUsd;
+
+    usageState.history.unshift({
+      ts: new Date().toISOString(),
+      action,
+      model,
+      inputTokens,
+      outputTokens,
+      costUsd,
+      ok: Boolean(ok),
+      error: ok ? '' : String(errorMsg || '').slice(0, 120)
+    });
+    if (usageState.history.length > 50) {
+      usageState.history = usageState.history.slice(0, 50);
+    }
+
+    saveUsageState();
+    renderUsageBadge();
+    if (el.usageModal && !el.usageModal.classList.contains('hidden')) {
+      renderUsageModal();
+    }
+  }
+
+  function renderUsageBadge() {
+    if (!el.usageInputBadge) return;
+    el.usageInputBadge.textContent = formatCompactTokens(usageState.totalInputTokens);
+    el.usageOutputBadge.textContent = formatCompactTokens(usageState.totalOutputTokens);
+    el.usageCostBadge.textContent = formatUsd(usageState.totalCostUsd);
+  }
+
+  function renderUsageModal() {
+    if (!el.usageModal) return;
+    el.usageTotalInput.textContent = usageState.totalInputTokens.toLocaleString();
+    el.usageTotalOutput.textContent = usageState.totalOutputTokens.toLocaleString();
+
+    const subParts = [];
+    if (usageState.totalThoughtTokens > 0) subParts.push(`${formatCompactTokens(usageState.totalThoughtTokens)} thinking`);
+    if (usageState.totalImageOutputTokens > 0) subParts.push(`${formatCompactTokens(usageState.totalImageOutputTokens)} image`);
+    el.usageOutputSub.textContent = subParts.length > 0 ? subParts.join(' • ') : 'Text, thinking & image';
+
+    el.usageTotalCalls.textContent = usageState.totalCalls.toLocaleString();
+    el.usageCallsSub.textContent = usageState.failedCalls > 0
+      ? `${usageState.failedCalls} failed / retried`
+      : 'Includes retries';
+
+    el.usageTotalCost.textContent = formatUsd(usageState.totalCostUsd);
+    el.usageTotalTokensSub.textContent = `${usageState.totalTokens.toLocaleString()} total tokens`;
+
+    const modelEntries = Object.entries(usageState.byModel).sort((a, b) => b[1].costUsd - a[1].costUsd);
+    if (modelEntries.length === 0) {
+      el.usageModelTableBody.innerHTML = '<tr><td colspan="5" class="usage-empty">No API calls recorded yet.</td></tr>';
+    } else {
+      el.usageModelTableBody.innerHTML = modelEntries.map(([model, stats]) => `
+        <tr>
+          <td>${escapeHtml(model)}</td>
+          <td class="num">${stats.calls}${stats.failedCalls ? ` (${stats.failedCalls} err)` : ''}</td>
+          <td class="num">${stats.inputTokens.toLocaleString()}</td>
+          <td class="num">${stats.outputTokens.toLocaleString()}</td>
+          <td class="num cost-cell">${formatUsd(stats.costUsd)}</td>
+        </tr>
+      `).join('');
+    }
+
+    if (usageState.history.length === 0) {
+      el.usageHistoryList.innerHTML = '<div class="usage-empty">No API calls recorded yet.</div>';
+    } else {
+      el.usageHistoryList.innerHTML = usageState.history.map(item => {
+        const timeStr = new Date(item.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        return `
+          <div class="usage-history-row" title="${escapeHtml(item.error || item.action)}">
+            <div class="usage-history-left">
+              <span class="usage-status-tag ${item.ok ? 'ok' : 'err'}">${item.ok ? 'OK' : 'ERR'}</span>
+              <span>${escapeHtml(timeStr)}</span>
+              <strong>${escapeHtml(item.action)}</strong>
+              <span style="color: var(--text-muted)">${escapeHtml(item.model)}</span>
+            </div>
+            <div class="usage-history-right">
+              <span>In ${item.inputTokens.toLocaleString()} / Out ${item.outputTokens.toLocaleString()}</span>
+              <strong style="color: var(--accent)">${formatUsd(item.costUsd)}</strong>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+
+  function openUsageModal() {
+    renderUsageModal();
+    el.usageModal.classList.remove('hidden');
+  }
+
+  function closeUsageModal() {
+    if (el.usageModal) el.usageModal.classList.add('hidden');
+  }
+
+  if (el.btnUsageStats) el.btnUsageStats.addEventListener('click', openUsageModal);
+  if (el.btnCloseUsageModal) el.btnCloseUsageModal.addEventListener('click', closeUsageModal);
+  if (el.btnDoneUsage) el.btnDoneUsage.addEventListener('click', closeUsageModal);
+  if (el.btnResetUsage) {
+    el.btnResetUsage.addEventListener('click', () => {
+      if (!confirm('Reset cumulative token and cost counter to zero?')) return;
+      usageState = createEmptyUsageState();
+      saveUsageState();
+      renderUsageBadge();
+      renderUsageModal();
+      showToast('Token & cost counter reset');
+    });
   }
 
   function syncSelectionOrder() {
@@ -1110,18 +1351,22 @@
     shot.isExplaining = true;
     renderGrid();
 
+    const modelUsed = getTextModel();
+    let recorded = false;
     try {
       const resp = await fetch('/api/explain-frame', {
         method: 'POST',
         headers: apiHeaders(),
         body: JSON.stringify({
           prompt,
-          textModel: getTextModel(),
+          textModel: modelUsed,
           frameImageDataUrl: shot.imageData || ''
         })
       });
 
       const data = await resp.json();
+      recordUsage(`Explain Frame #${formatShotNum(idx)}`, data.model || modelUsed, data.usage, resp.ok, data.error);
+      recorded = true;
       if (!resp.ok) throw new Error(data.error || 'Explanation generation failed');
 
       shot.explanation = data.explanation || '';
@@ -1131,6 +1376,7 @@
       showToast(`Generated ${EXPLAIN_LANG_LABELS[state.explainLanguage || 'english']} explanation`);
       return true;
     } catch (err) {
+      if (!recorded) recordUsage(`Explain Frame #${formatShotNum(idx)}`, modelUsed, null, false, err.message);
       shot.isExplaining = false;
       renderGrid();
       const msg = err.message || 'Explanation generation failed';
@@ -1143,10 +1389,11 @@
   }
 
   // =========================================================================
-  // Gemini CLI Image Generation (Single Frame & Batch Selected Frames)
+  // Gemini API Image Generation (Single Frame & Batch Selected Frames)
   // =========================================================================
   async function generateFrameImage(shotId) {
-    const shot = state.shots.find(s => s.id === shotId);
+    const idx = state.shots.findIndex(s => s.id === shotId);
+    const shot = state.shots[idx];
     if (!shot || shot.isGenerating) return false;
 
     const prompt = getEffectivePrompt(shot).trim();
@@ -1161,6 +1408,8 @@
     shot.isGenerating = true;
     renderGrid();
 
+    const modelUsed = getImageModel();
+    let recorded = false;
     try {
       const resp = await fetch('/api/generate-image', {
         method: 'POST',
@@ -1168,12 +1417,14 @@
         body: JSON.stringify({
           prompt,
           aspectRatio: state.aspectRatio,
-          model: getImageModel(),
+          model: modelUsed,
           referenceImages
         })
       });
 
       const data = await resp.json();
+      recordUsage(`Generate Frame #${formatShotNum(idx)}`, data.model || modelUsed, data.usage, resp.ok, data.error);
+      recorded = true;
       if (!resp.ok) {
         throw new Error(data.error || 'Image generation failed');
       }
@@ -1182,9 +1433,10 @@
       shot.isGenerating = false;
       saveState();
       renderGrid();
-      showToast(`Generated frame image (${data.model || getImageModel()})`);
+      showToast(`Generated frame image (${data.model || modelUsed})`);
       return true;
     } catch (err) {
+      if (!recorded) recordUsage(`Generate Frame #${formatShotNum(idx)}`, modelUsed, null, false, err.message);
       shot.isGenerating = false;
       renderGrid();
       const msg = err.message || 'Image generation failed';
@@ -1361,18 +1613,23 @@
 
     el.btnGenCharImg.disabled = true;
     el.btnGenCharImg.textContent = 'Generating...';
+    const charModel = getImageModel();
+    let charRecorded = false;
     try {
       const resp = await fetch('/api/generate-character', {
         method: 'POST',
         headers: apiHeaders(),
-        body: JSON.stringify({ name, description, visualStyle: state.visualStyle })
+        body: JSON.stringify({ name, description, visualStyle: state.visualStyle, model: charModel })
       });
       const data = await resp.json();
+      recordUsage(`Character Portrait${name ? ` (${name})` : ''}`, data.model || charModel, data.usage, resp.ok, data.error);
+      charRecorded = true;
       if (!resp.ok) throw new Error(data.error || 'Failed to generate portrait');
       editingCharTempImg = data.dataUrl || data.imageUrl;
       renderCharRefPreview();
       showToast('Character reference portrait generated');
     } catch (err) {
+      if (!charRecorded) recordUsage(`Character Portrait${name ? ` (${name})` : ''}`, charModel, null, false, err.message);
       showToast(err.message || 'Portrait generation failed', 4000);
       if (/api.?key|auth|credential/i.test(err.message || '')) openApiModal();
     } finally {
@@ -1424,7 +1681,7 @@
   });
 
   // =========================================================================
-  // Vague Scene Idea Expansion Modal (Gemini CLI)
+  // Vague Scene Idea Expansion Modal (Gemini API)
   // =========================================================================
   function openExpandModal() {
     if (state.characters.length > 0) {
@@ -1449,7 +1706,7 @@
     });
   });
 
-  // Expand using Gemini CLI (/api/expand)
+  // Expand using Gemini API (/api/expand)
   el.btnRunExpandGemini.addEventListener('click', async () => {
     const vagueInput = el.vagueSceneInput.value.trim();
     if (!vagueInput) {
@@ -1463,6 +1720,8 @@
     el.btnRunExpandGemini.disabled = true;
     el.expandBtnLabel.textContent = 'Expanding with Gemini...';
 
+    const expandModel = getTextModel();
+    let expandRecorded = false;
     try {
       const resp = await fetch('/api/expand', {
         method: 'POST',
@@ -1470,7 +1729,7 @@
         body: JSON.stringify({
           vagueInput,
           frameCount,
-          textModel: getTextModel(),
+          textModel: expandModel,
           visualStyle: state.visualStyle,
           aspectRatio: state.aspectRatio,
           characters: state.characters.map(c => ({ name: c.name, description: c.description }))
@@ -1478,6 +1737,8 @@
       });
 
       const data = await resp.json();
+      recordUsage(`Expand Scene (${frameCount}f)`, data.model || expandModel, data.usage, resp.ok, data.error);
+      expandRecorded = true;
       if (!resp.ok) throw new Error(data.error || 'Expansion failed');
 
       if (!Array.isArray(data.frames) || data.frames.length === 0) {
@@ -1523,6 +1784,7 @@
       closeExpandModal();
       showToast(`Expanded into ${newShots.length} frames! Review prompts & click Generate.`);
     } catch (err) {
+      if (!expandRecorded) recordUsage(`Expand Scene (${frameCount}f)`, expandModel, null, false, err.message);
       showToast(err.message || 'Scene expansion failed', 4500);
       if (/api.?key|auth|credential/i.test(err.message || '')) openApiModal();
     } finally {
@@ -2291,6 +2553,146 @@
     showToast('Storyboard reset');
   });
 
+  // =========================================================================
+  // Interactive Feature Preview / Guided Tour Mode
+  // =========================================================================
+  const TOUR_STEPS = [
+    {
+      label: 'Scene Setup',
+      selector: '.project-inputs',
+      title: '1. Project, Scene & Aspect Ratio',
+      desc: 'Name your film project, set the scene slugline, choose cinema aspect ratios (2.39:1 Scope, 16:9 Widescreen, 9:16 Vertical, etc.), and adjust the storyboard grid columns and visual style.',
+      tip: 'Tip: Changing the Visual Style in the sub-bar automatically updates the AI image prompt template for all frames.'
+    },
+    {
+      label: 'Expand Scene',
+      selector: '#btnExpandScene',
+      title: '2. Expand Vague Scene Idea with AI',
+      desc: 'Start with a rough 1–2 line idea and let Gemini expand it into 2–12 structured storyboard frames complete with shot sizes (EWS–ECU), camera angles, movements, lenses, dialogue, and image prompts.',
+      tip: 'Tip: Define your characters first so Gemini automatically assigns them to the right shots.'
+    },
+    {
+      label: 'Characters',
+      selector: '.cast-bar',
+      title: '3. Character References for Visual Consistency',
+      desc: 'Add cast members with appearance descriptions and upload or AI-generate reference portraits. Tagged characters are attached as reference images whenever you generate a frame.',
+      tip: 'Tip: Click any character pill to edit their description or regenerate their reference portrait.'
+    },
+    {
+      label: 'Frames & Batch AI',
+      selector: '#storyboardGrid',
+      title: '4. Storyboard Cards, Sketching & Batch Generation',
+      desc: 'Each frame card lets you generate AI art, sketch directly on canvas with rule-of-thirds guides, upload custom art, reorder shots, and select frames in sequence for batch AI image generation.',
+      tip: 'Tip: Use the selection bar above the grid to select specific frames and generate images in order.'
+    },
+    {
+      label: 'Explanations',
+      selector: '#explainLangSelect',
+      title: '5. Director Frame Explanations (English / Tinglish / Telugu)',
+      desc: 'Generate director-style explanations for individual frames or all selected frames in English, Tinglish, or Telugu — Gemini even looks at your generated frame image when explaining it.',
+      tip: 'Tip: Switch the explanation language in the sub-bar before clicking Explain.'
+    },
+    {
+      label: 'Animatic & PDF',
+      selector: '#btnExportPdfModal',
+      title: '6. Animatic Theater & Frame-by-Frame PDF Export',
+      desc: 'Play your storyboard as a timed Animatic preview with camera HUD and dialogue subtitles, or export a customizable frame-by-frame PDF (or save/load Project JSON via the ⋮ menu).',
+      tip: 'Tip: You can export all frames or only your selected frames in 1-up, 2-up, or 4-up PDF layouts.'
+    },
+    {
+      label: 'Tokens & Cost',
+      selector: '#btnUsageStats',
+      title: '7. Gemini API Settings & Live Token/Cost Counter',
+      desc: 'Configure your Gemini API key and text/image models under Gemini API. This live counter tracks cumulative Input tokens, Output tokens (including thinking & image tokens), and estimated USD cost across every call and retry.',
+      tip: 'Tip: Click the token/cost pill anytime to see per-model totals, recent call history, or reset the counter.'
+    }
+  ];
+
+  const tourBackdrop = document.getElementById('tourBackdrop');
+  const tourDock = document.getElementById('tourDock');
+  const tourStepBadge = document.getElementById('tourStepBadge');
+  const tourChips = document.getElementById('tourChips');
+  const tourTitle = document.getElementById('tourTitle');
+  const tourDesc = document.getElementById('tourDesc');
+  const tourTip = document.getElementById('tourTip');
+  const btnFeatureTour = document.getElementById('btnFeatureTour');
+  const btnCloseTour = document.getElementById('btnCloseTour');
+  const btnTourPrev = document.getElementById('btnTourPrev');
+  const btnTourNext = document.getElementById('btnTourNext');
+  const btnTourSkip = document.getElementById('btnTourSkip');
+
+  let tourActive = false;
+  let tourIndex = 0;
+  let currentTourTarget = null;
+
+  function clearTourHighlight() {
+    if (currentTourTarget) {
+      currentTourTarget.classList.remove('tour-highlight');
+      currentTourTarget = null;
+    }
+  }
+
+  function renderTourStep(index) {
+    tourIndex = Math.max(0, Math.min(index, TOUR_STEPS.length - 1));
+    const step = TOUR_STEPS[tourIndex];
+
+    clearTourHighlight();
+    const target = document.querySelector(step.selector);
+    if (target) {
+      currentTourTarget = target;
+      target.classList.add('tour-highlight');
+      target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    }
+
+    tourStepBadge.textContent = `Feature Preview • ${tourIndex + 1} of ${TOUR_STEPS.length}`;
+    tourTitle.textContent = step.title;
+    tourDesc.textContent = step.desc;
+    tourTip.textContent = step.tip;
+
+    tourChips.innerHTML = TOUR_STEPS.map((s, i) => `
+      <button type="button" class="tour-chip ${i === tourIndex ? 'active' : ''}" data-tour-idx="${i}">
+        ${escapeHtml(s.label)}
+      </button>
+    `).join('');
+
+    btnTourPrev.disabled = tourIndex === 0;
+    btnTourNext.textContent = tourIndex === TOUR_STEPS.length - 1 ? 'Finish ✓' : 'Next →';
+  }
+
+  function startFeatureTour(startIdx = 0) {
+    if (!tourDock || !tourBackdrop) return;
+    tourActive = true;
+    tourBackdrop.classList.remove('hidden');
+    tourDock.classList.remove('hidden');
+    renderTourStep(startIdx);
+  }
+
+  function closeFeatureTour() {
+    tourActive = false;
+    clearTourHighlight();
+    if (tourBackdrop) tourBackdrop.classList.add('hidden');
+    if (tourDock) tourDock.classList.add('hidden');
+  }
+
+  if (btnFeatureTour) btnFeatureTour.addEventListener('click', () => startFeatureTour(0));
+  if (btnCloseTour) btnCloseTour.addEventListener('click', closeFeatureTour);
+  if (btnTourSkip) btnTourSkip.addEventListener('click', closeFeatureTour);
+  if (tourBackdrop) tourBackdrop.addEventListener('click', closeFeatureTour);
+  if (btnTourPrev) btnTourPrev.addEventListener('click', () => renderTourStep(tourIndex - 1));
+  if (btnTourNext) {
+    btnTourNext.addEventListener('click', () => {
+      if (tourIndex >= TOUR_STEPS.length - 1) closeFeatureTour();
+      else renderTourStep(tourIndex + 1);
+    });
+  }
+  if (tourChips) {
+    tourChips.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-tour-idx]');
+      if (!btn) return;
+      renderTourStep(Number(btn.dataset.tourIdx));
+    });
+  }
+
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       closeSketchModal();
@@ -2299,6 +2701,12 @@
       closeApiModal();
       closePdfModal();
       closeAnimaticModal();
+      closeUsageModal();
+      closeFeatureTour();
+    } else if (tourActive && e.key === 'ArrowRight') {
+      if (tourIndex < TOUR_STEPS.length - 1) renderTourStep(tourIndex + 1);
+    } else if (tourActive && e.key === 'ArrowLeft') {
+      if (tourIndex > 0) renderTourStep(tourIndex - 1);
     }
   });
 
@@ -2311,5 +2719,6 @@
   syncHeaderInputs();
   renderCharacterBar();
   renderGrid();
+  renderUsageBadge();
   checkCliStatus();
 })();
