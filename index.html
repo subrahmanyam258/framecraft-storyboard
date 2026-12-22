@@ -139,6 +139,18 @@
     </div>
   </section>
 
+  <!-- Scene Environment Continuity Strip -->
+  <section class="continuity-bar no-print" aria-label="Scene Environment Continuity">
+    <label class="continuity-input-wrap" title="Locked location, architecture, surroundings, and lighting carried into every frame prompt">
+      <span class="continuity-label">🔒 Setting Continuity</span>
+      <input id="environmentBibleInput" type="text" placeholder="Lock location &amp; surroundings across all frames (e.g. Isolated house in woods, no neighboring buildings, dim blue moonlight)..." />
+    </label>
+    <label class="continuity-toggle" title="Automatically attach the previous generated frame as a location &amp; lighting reference (while obeying this frame's new camera angle and edits)">
+      <input id="chkVisualContinuity" type="checkbox" checked />
+      <span>Visual Continuity Ref</span>
+    </label>
+  </section>
+
   <!-- Character Cast & Visual Reference Panel -->
   <section class="cast-bar no-print" aria-label="Character Cast and Visual References">
     <div class="cast-bar-header">

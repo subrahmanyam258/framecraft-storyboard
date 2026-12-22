@@ -58,6 +58,8 @@
     sceneNumber: '14',
     director: 'A. Kurosawa',
     visualStyle: 'Cinematic 35mm movie film still, dramatic lighting, shallow depth of field, rich film grain',
+    environmentBible: '',
+    visualContinuity: true,
     explainLanguage: 'english',
     aspectRatio: '1.7778',
     gridCols: 3,
@@ -101,6 +103,8 @@
     sceneNumber: document.getElementById('sceneNumber'),
     directorName: document.getElementById('directorName'),
     visualStyleSelect: document.getElementById('visualStyleSelect'),
+    environmentBibleInput: document.getElementById('environmentBibleInput'),
+    chkVisualContinuity: document.getElementById('chkVisualContinuity'),
     explainLangSelect: document.getElementById('explainLangSelect'),
     aspectRatioSelect: document.getElementById('aspectRatioSelect'),
     shotCountBadge: document.getElementById('shotCountBadge'),
@@ -552,15 +556,98 @@
     return state.selectionOrder.map(id => byId.get(id)).filter(Boolean);
   }
 
+  // IndexedDB persistence so large storyboards with full-res images survive page reloads
+  const IDB_NAME = 'FrameCraftStudioDB';
+  const IDB_STORE = 'state';
+  let idbInstancePromise = null;
+
+  function openStateDb() {
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    if (idbInstancePromise) return idbInstancePromise;
+    idbInstancePromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    return idbInstancePromise;
+  }
+
+  function idbWriteState(payload) {
+    openStateDb().then(db => {
+      if (!db) return;
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put(payload, STORAGE_KEY);
+      } catch (e) {
+        console.warn('IndexedDB save warning:', e);
+      }
+    });
+  }
+
+  function idbReadState() {
+    return openStateDb().then(db => {
+      if (!db) return null;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(IDB_STORE, 'readonly');
+          const req = tx.objectStore(IDB_STORE).get(STORAGE_KEY);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+  }
+
+  function hydrateParsedState(parsed) {
+    if (!parsed || !Array.isArray(parsed.shots)) return false;
+    state = {
+      ...state,
+      ...parsed,
+      environmentBible: typeof parsed.environmentBible === 'string' ? parsed.environmentBible : '',
+      visualContinuity: parsed.visualContinuity !== undefined ? Boolean(parsed.visualContinuity) : true,
+      explainLanguage: parsed.explainLanguage || 'english',
+      characters: Array.isArray(parsed.characters) ? parsed.characters : [],
+      selectionOrder: Array.isArray(parsed.selectionOrder) ? parsed.selectionOrder : [],
+      shots: parsed.shots.map(s => ({
+        selected: true,
+        characterIds: [],
+        promptOverride: null,
+        aiImagePrompt: '',
+        revisionNote: '',
+        explanation: '',
+        explainPromptOverride: null,
+        ...s,
+        isGenerating: false,
+        isExplaining: false
+      }))
+    };
+    syncSelectionOrder();
+    return true;
+  }
+
   function saveState() {
     syncSelectionOrder();
     const cleanShots = state.shots.map(({ isGenerating, isExplaining, ...rest }) => rest);
     const toSave = { ...state, shots: cleanShots };
+    // Always persist full state (including base64 images) to IndexedDB
+    idbWriteState(toSave);
+    // Also mirror to localStorage for instant synchronous startup when within quota
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
     } catch (e) {
-      console.warn('localStorage quota warning, saving compact state:', e);
-      // Strip heavy inline data:image/ blobs from localStorage while keeping /generated/ URLs and all edits intact
+      console.warn('localStorage quota warning, saving compact state (full images saved in IndexedDB):', e);
       try {
         const compact = {
           ...toSave,
@@ -575,7 +662,7 @@
         };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(compact));
       } catch (e2) {
-        console.warn('localStorage compact save also failed:', e2);
+        console.warn('localStorage compact save also failed (saved in IndexedDB):', e2);
       }
     }
   }
@@ -585,27 +672,7 @@
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && Array.isArray(parsed.shots)) {
-          state = {
-            ...state,
-            ...parsed,
-            explainLanguage: parsed.explainLanguage || 'english',
-            characters: Array.isArray(parsed.characters) ? parsed.characters : [],
-            selectionOrder: Array.isArray(parsed.selectionOrder) ? parsed.selectionOrder : [],
-            shots: parsed.shots.map(s => ({
-              selected: true,
-              characterIds: [],
-              promptOverride: null,
-              explanation: '',
-              explainPromptOverride: null,
-              ...s,
-              isGenerating: false,
-              isExplaining: false
-            }))
-          };
-          syncSelectionOrder();
-          return true;
-        }
+        if (hydrateParsedState(parsed)) return true;
       }
     } catch (e) {
       console.warn('Could not load saved state:', e);
@@ -654,16 +721,36 @@
     }
   }
 
-  function composeAutoPrompt(shot) {
+  function composeAutoPrompt(shot, shotIdx = -1) {
+    const idx = shotIdx >= 0 ? shotIdx : state.shots.findIndex(s => s.id === shot.id);
     const parts = [];
     const sizeLabel = SHOT_SIZE_FULL[shot.size] || shot.size;
+
+    if (shot.revisionNote && shot.revisionNote.trim()) {
+      parts.push(`MANDATORY EDIT / REVISION INSTRUCTIONS (MUST STRICTLY OBEY, OVERRIDE ANY PRIOR DEFAULTS): ${shot.revisionNote.trim()}`);
+    }
+
     parts.push(`Generate a ${getAspectRatioShort(state.aspectRatio)} movie storyboard frame.`);
     parts.push(`Camera: ${sizeLabel} (${shot.size}), ${shot.angle}, ${shot.lens} lens${shot.movement !== 'Static' ? `, ${shot.movement} movement feel` : ''}.`);
+
     if (state.sceneSlug) {
       parts.push(`Scene setting: ${state.sceneSlug}.`);
     }
-    if (shot.action && shot.action.trim()) {
+    if (state.environmentBible && state.environmentBible.trim()) {
+      parts.push(`Locked environment & continuity (keep identical across all frames): ${state.environmentBible.trim()}`);
+    }
+
+    if (shot.aiImagePrompt && shot.aiImagePrompt.trim()) {
+      parts.push(`Scene composition: ${shot.aiImagePrompt.trim()}`);
+    } else if (shot.action && shot.action.trim()) {
       parts.push(`Action & composition: ${shot.action.trim()}`);
+    }
+
+    if (idx > 0) {
+      const prevShot = state.shots[idx - 1];
+      if (prevShot && prevShot.action && prevShot.action.trim()) {
+        parts.push(`Continuity from previous frame (Frame ${formatShotNum(idx - 1)}): Keep the same location, surroundings, lighting, and wardrobe; this shot follows immediately after: "${prevShot.action.trim().slice(0, 180)}".`);
+      }
     }
 
     const chars = getFrameCharacters(shot);
@@ -698,11 +785,15 @@
     }
   }
 
-  function getEffectivePrompt(shot) {
+  function getEffectivePrompt(shot, shotIdx = -1) {
     if (shot.promptOverride !== null && shot.promptOverride !== undefined) {
-      return shot.promptOverride;
+      const base = shot.promptOverride;
+      if (shot.revisionNote && shot.revisionNote.trim() && !base.includes(shot.revisionNote.trim())) {
+        return `MANDATORY EDIT / REVISION INSTRUCTIONS (MUST STRICTLY OBEY): ${shot.revisionNote.trim()}\n\n${base}`;
+      }
+      return base;
     }
-    return composeAutoPrompt(shot);
+    return composeAutoPrompt(shot, shotIdx);
   }
 
   function composeExplainPrompt(shot, shotIdx) {
@@ -896,6 +987,8 @@
     el.directorName.value = state.director;
     el.aspectRatioSelect.value = state.aspectRatio;
     el.visualStyleSelect.value = state.visualStyle;
+    if (el.environmentBibleInput) el.environmentBibleInput.value = state.environmentBible || '';
+    if (el.chkVisualContinuity) el.chkVisualContinuity.checked = state.visualContinuity !== false;
     el.explainLangSelect.value = state.explainLanguage || 'english';
     document.documentElement.style.setProperty('--aspect-ratio', state.aspectRatio);
 
@@ -963,11 +1056,11 @@
       const card = document.createElement('article');
       card.className = `shot-card ${shot.selected ? 'selected' : ''}`;
       card.dataset.id = shot.id;
-      card.draggable = true;
+      card.draggable = false;
 
       const shotNum = formatShotNum(index);
       const selRank = getSelectionRank(shot.id);
-      const effectivePrompt = getEffectivePrompt(shot);
+      const effectivePrompt = getEffectivePrompt(shot, index);
       const isCustomPrompt = shot.promptOverride !== null && shot.promptOverride !== undefined;
       const effectiveExplainPrompt = getEffectiveExplainPrompt(shot, index);
       const isCustomExplainPrompt = shot.explainPromptOverride !== null && shot.explainPromptOverride !== undefined;
@@ -1075,10 +1168,13 @@
               <div class="prompt-review-actions">
                 ${isCustomPrompt ? `<button type="button" class="prompt-mini-btn" data-action="reset-prompt" title="Re-sync prompt from frame specs and characters">Reset</button>` : ''}
                 <button type="button" class="prompt-mini-btn" data-action="copy-prompt" title="Copy prompt to paste into Gemini or ChatGPT">📋 Copy</button>
-                <button type="button" class="prompt-mini-btn gen" data-action="generate-frame" ${shot.isGenerating ? 'disabled' : ''}>✨ Generate</button>
+                <button type="button" class="prompt-mini-btn gen" data-action="generate-frame" ${shot.isGenerating ? 'disabled' : ''}>✨ ${shot.imageData ? 'Regenerate' : 'Generate'}</button>
               </div>
             </div>
             ${refChipsHtml}
+            <div class="revision-note-row">
+              <input type="text" class="revision-note-input" data-field="revisionNote" value="${escapeHtml(shot.revisionNote || '')}" placeholder="✏️ Fix / Change instruction (e.g. empty house, no people in window; flip character direction)..." title="High-priority edit instruction prepended to the prompt on regeneration" />
+            </div>
             <textarea class="prompt-textarea" data-field="prompt" placeholder="Ready-to-paste image generation prompt for Gemini CLI, Gemini web, or ChatGPT...">${escapeHtml(effectivePrompt)}</textarea>
           </div>
 
@@ -1113,18 +1209,22 @@
   }
 
   function refreshPromptTextareaInCard(card, shot) {
-    if (shot.promptOverride === null || shot.promptOverride === undefined) {
-      const promptArea = card.querySelector('.prompt-textarea[data-field="prompt"]');
-      if (promptArea) promptArea.value = composeAutoPrompt(shot);
-      const badge = card.querySelector('.prompt-mode-badge');
-      if (badge) {
-        badge.textContent = 'Auto';
-        badge.classList.remove('custom');
+    const idx = state.shots.findIndex(s => s.id === shot.id);
+    const promptArea = card.querySelector('.prompt-textarea[data-field="prompt"]');
+    if (promptArea) {
+      if (shot.promptOverride === null || shot.promptOverride === undefined) {
+        promptArea.value = composeAutoPrompt(shot, idx);
+        const badge = card.querySelector('.prompt-mode-badge');
+        if (badge) {
+          badge.textContent = 'Auto';
+          badge.classList.remove('custom');
+        }
+      } else {
+        promptArea.value = getEffectivePrompt(shot, idx);
       }
     }
     if (shot.explainPromptOverride === null || shot.explainPromptOverride === undefined) {
       const explainArea = card.querySelector('.prompt-textarea[data-field="explainPrompt"]');
-      const idx = state.shots.findIndex(s => s.id === shot.id);
       if (explainArea && idx !== -1) explainArea.value = composeExplainPrompt(shot, idx);
     }
   }
@@ -1147,16 +1247,21 @@
             badge.textContent = 'Edited';
             badge.classList.add('custom');
           }
+        } else if (field === 'revisionNote') {
+          shot.revisionNote = e.target.value;
+          refreshPromptTextareaInCard(card, shot);
         } else if (field === 'explanation') {
           shot.explanation = e.target.value;
         } else if (field === 'explainPrompt') {
           shot.explainPromptOverride = e.target.value;
         } else {
           shot[field] = e.target.value;
-          // Any edit to frame visual fields (action, size, angle, movement, lens)
-          // must override a stale expanded/previous promptOverride so regeneration reflects the change.
-          if (['size', 'angle', 'movement', 'lens', 'action'].includes(field) && shot.promptOverride !== null && shot.promptOverride !== undefined) {
-            shot.promptOverride = null;
+          // Any edit to frame visual fields clears stale expanded/overridden prompts so regeneration reflects the change
+          if (['action', 'size', 'angle', 'movement', 'lens'].includes(field)) {
+            shot.aiImagePrompt = '';
+            if (shot.promptOverride !== null && shot.promptOverride !== undefined) {
+              shot.promptOverride = null;
+            }
           }
           refreshPromptTextareaInCard(card, shot);
         }
@@ -1164,7 +1269,7 @@
       };
 
       input.addEventListener('change', handler);
-      if (input.tagName === 'TEXTAREA') {
+      if (input.tagName === 'TEXTAREA' || input.dataset.field === 'revisionNote') {
         input.addEventListener('input', handler);
       }
     });
@@ -1311,10 +1416,28 @@
       });
     }
 
-    // Drag & Drop Reorder
+    // Drag & Drop Reorder (strictly via .drag-handle so selecting text never drags the card)
+    const dragHandle = card.querySelector('.drag-handle');
+    let allowCardDrag = false;
+    if (dragHandle) {
+      const enableDrag = () => {
+        allowCardDrag = true;
+        card.draggable = true;
+      };
+      const disableDrag = () => {
+        allowCardDrag = false;
+        card.draggable = false;
+      };
+      dragHandle.addEventListener('pointerdown', enableDrag);
+      dragHandle.addEventListener('mousedown', enableDrag);
+      card.addEventListener('pointerup', disableDrag);
+      card.addEventListener('mouseup', disableDrag);
+    }
+
     card.addEventListener('dragstart', (e) => {
-      if (['TEXTAREA', 'INPUT', 'SELECT', 'BUTTON'].includes(e.target.tagName)) {
+      if (!allowCardDrag || e.target.closest('textarea, input, select, button, label, summary, details')) {
         e.preventDefault();
+        card.draggable = false;
         return;
       }
       dragSourceId = shotId;
@@ -1322,6 +1445,8 @@
       e.dataTransfer.effectAllowed = 'move';
     });
     card.addEventListener('dragend', () => {
+      allowCardDrag = false;
+      card.draggable = false;
       card.classList.remove('dragging');
       document.querySelectorAll('.shot-card.drag-over').forEach(c => c.classList.remove('drag-over'));
       dragSourceId = null;
@@ -1358,6 +1483,8 @@
       dialogue: '',
       characterIds: [],
       promptOverride: null,
+      aiImagePrompt: '',
+      revisionNote: '',
       explanation: '',
       explainPromptOverride: null,
       imageData: '',
@@ -1428,7 +1555,7 @@
     const shot = state.shots[idx];
     if (!shot || shot.isGenerating) return false;
 
-    const basePrompt = getEffectivePrompt(shot).trim();
+    const basePrompt = getEffectivePrompt(shot, idx).trim();
     if (!basePrompt) {
       showToast('Add a description or prompt before generating');
       return false;
@@ -1441,7 +1568,25 @@
       : basePrompt;
 
     const refChars = getFrameCharacters(shot).filter(c => !!c.imageData);
-    const referenceImages = refChars.map(c => ({ name: c.name, dataUrl: c.imageData }));
+    const referenceImages = refChars.map(c => ({ name: c.name, dataUrl: c.imageData, role: 'character' }));
+
+    // Attach nearest previous generated frame as location/lighting continuity reference when enabled
+    if (state.visualContinuity !== false && idx > 0) {
+      let prevIdx = -1;
+      for (let j = idx - 1; j >= 0; j--) {
+        if (state.shots[j] && state.shots[j].imageData) {
+          prevIdx = j;
+          break;
+        }
+      }
+      if (prevIdx !== -1) {
+        referenceImages.push({
+          name: `Frame ${formatShotNum(prevIdx)}`,
+          dataUrl: state.shots[prevIdx].imageData,
+          role: 'continuity'
+        });
+      }
+    }
 
     shot.isGenerating = true;
     renderGrid();
@@ -1467,7 +1612,8 @@
         throw new Error(data.error || 'Image generation failed');
       }
 
-      const freshUrl = data.imageUrl ? `${data.imageUrl}?v=${Date.now()}` : data.dataUrl;
+      // Prefer dataUrl so IndexedDB persists images across server restarts; keep cache-busted URL fallback
+      const freshUrl = data.dataUrl || (data.imageUrl ? `${data.imageUrl}?v=${Date.now()}` : '');
       shot.imageData = freshUrl;
       shot.lastGeneratedPrompt = basePrompt;
       shot.genIteration = nextIter;
@@ -1789,6 +1935,9 @@
       if (replaceMode) {
         if (data.projectTitle) state.projectTitle = data.projectTitle;
         if (data.sceneSlug) state.sceneSlug = data.sceneSlug;
+        if (data.environmentBible) state.environmentBible = data.environmentBible;
+      } else if (data.environmentBible && !state.environmentBible) {
+        state.environmentBible = data.environmentBible;
       }
 
       const newShots = data.frames.map(f => {
@@ -1810,9 +1959,14 @@
           action: f.action || '',
           dialogue: f.dialogue || '',
           characterIds: matchedCharIds,
-          promptOverride: f.imagePrompt || null,
+          promptOverride: null,
+          aiImagePrompt: f.imagePrompt || '',
+          revisionNote: '',
+          explanation: '',
+          explainPromptOverride: null,
           imageData: '',
-          isGenerating: false
+          isGenerating: false,
+          isExplaining: false
         };
       });
 
@@ -2072,19 +2226,33 @@
 
     if (stampType === 'horizon') {
       const hy = h * 0.54;
-      targetCtx.lineWidth = 2.5;
-      targetCtx.strokeStyle = stroke;
-      targetCtx.globalAlpha = 0.78;
-      targetCtx.beginPath();
-      targetCtx.moveTo(0, hy);
-      targetCtx.lineTo(w, hy);
-      targetCtx.stroke();
-      [-0.6, -0.25, 0.25, 0.6].forEach(off => {
+      const drawGridPass = (color, lineW) => {
+        targetCtx.strokeStyle = color;
+        targetCtx.lineWidth = lineW;
+        // Horizon line
         targetCtx.beginPath();
-        targetCtx.moveTo(w * 0.5, hy);
-        targetCtx.lineTo(w * (0.5 + off * 1.4), h);
+        targetCtx.moveTo(0, hy);
+        targetCtx.lineTo(w, hy);
         targetCtx.stroke();
-      });
+        // Perspective rays from vanishing point
+        [-1.0, -0.6, -0.25, 0, 0.25, 0.6, 1.0].forEach(off => {
+          targetCtx.beginPath();
+          targetCtx.moveTo(w * 0.5, hy);
+          targetCtx.lineTo(w * (0.5 + off * 1.4), h);
+          targetCtx.stroke();
+        });
+        // Horizontal ground-plane perspective depth lines
+        [0.12, 0.28, 0.48, 0.72].forEach(frac => {
+          const y = hy + (h - hy) * frac;
+          targetCtx.beginPath();
+          targetCtx.moveTo(0, y);
+          targetCtx.lineTo(w, y);
+          targetCtx.stroke();
+        });
+      };
+      // Dual-stroke (dark halo + bright amber) ensures clear visibility on both dark film stills and light sketch paper
+      drawGridPass('rgba(10, 12, 16, 0.55)', 3.6);
+      drawGridPass('rgba(245, 185, 66, 0.92)', 1.8);
     } else if (stampType === 'person-center') {
       drawPerson(w * 0.5, h * 0.88, Math.min(w, h) / 280);
     } else if (stampType === 'two-shot') {
@@ -2818,6 +2986,22 @@
     }
   });
 
+  if (el.environmentBibleInput) {
+    el.environmentBibleInput.addEventListener('input', () => {
+      state.environmentBible = el.environmentBibleInput.value;
+      saveState();
+      renderGrid();
+    });
+  }
+
+  if (el.chkVisualContinuity) {
+    el.chkVisualContinuity.addEventListener('change', () => {
+      state.visualContinuity = el.chkVisualContinuity.checked;
+      saveState();
+      showToast(state.visualContinuity ? 'Visual continuity ref enabled' : 'Visual continuity ref disabled');
+    });
+  }
+
   // =========================================================================
   // Initialization
   // =========================================================================
@@ -2829,4 +3013,13 @@
   renderGrid();
   renderUsageBadge();
   checkCliStatus();
+
+  // Hydrate full image-rich state from IndexedDB if available (recovers images beyond localStorage quota)
+  idbReadState().then((idbParsed) => {
+    if (idbParsed && hydrateParsedState(idbParsed) && state.shots.length > 0) {
+      syncHeaderInputs();
+      renderCharacterBar();
+      renderGrid();
+    }
+  });
 })();
