@@ -146,45 +146,80 @@ def parse_image_input(image_ref)
   nil
 end
 
-def call_gemini_interactions(api_key, payload)
+def call_gemini_interactions(api_key, payload, max_attempts: 2)
   uri = URI.parse(GEMINI_INTERACTIONS_URL)
-  http = Net::HTTP.new(uri.host, uri.port)
-  http.use_ssl = true
-  http.open_timeout = 15
-  http.read_timeout = 180
+  attempt = 0
 
-  request = Net::HTTP::Post.new(uri.request_uri)
-  request['Content-Type'] = 'application/json'
-  request['x-goog-api-key'] = api_key
-  request.body = JSON.generate(payload)
+  loop do
+    attempt += 1
+    begin
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = true
+      http.open_timeout = 15
+      http.read_timeout = 180
 
-  response = http.request(request)
-  parsed = begin
-    JSON.parse(response.body.to_s)
-  rescue JSON::ParserError
-    nil
+      request = Net::HTTP::Post.new(uri.request_uri)
+      request['Content-Type'] = 'application/json'
+      request['x-goog-api-key'] = api_key
+      request.body = JSON.generate(payload)
+
+      response = http.request(request)
+      parsed = begin
+        JSON.parse(response.body.to_s)
+      rescue JSON::ParserError
+        nil
+      end
+
+      unless response.is_a?(Net::HTTPSuccess)
+        err_detail = if parsed.is_a?(Hash)
+                       parsed.dig('error', 'message') || parsed['message'] || response.body.to_s[0, 500]
+                     else
+                       response.body.to_s[0, 500]
+                     end
+        status_code = response.code.to_i
+        if [429, 500, 502, 503, 504].include?(status_code) && attempt < max_attempts
+          sleep(1.2 * attempt)
+          next
+        end
+        mapped_status = [400, 401, 403, 404, 429].include?(status_code) ? status_code : 502
+        return [nil, "Gemini API error (#{status_code}): #{err_detail}", mapped_status]
+      end
+
+      unless parsed.is_a?(Hash)
+        if attempt < max_attempts
+          sleep(1.0 * attempt)
+          next
+        end
+        return [nil, 'Gemini API returned non-JSON response.', 502]
+      end
+
+      return [parsed, nil, 200]
+    rescue Net::OpenTimeout, Net::ReadTimeout => e
+      if attempt < max_attempts
+        sleep(1.5 * attempt)
+        next
+      end
+      return [nil, "Gemini API request timed out: #{e.message}", 504]
+    rescue StandardError => e
+      if attempt < max_attempts
+        sleep(1.0 * attempt)
+        next
+      end
+      return [nil, "Gemini API request failed: #{e.message}", 502]
+    end
   end
+end
 
-  unless response.is_a?(Net::HTTPSuccess)
-    err_detail = if parsed.is_a?(Hash)
-                   parsed.dig('error', 'message') || parsed['message'] || response.body.to_s[0, 500]
-                 else
-                   response.body.to_s[0, 500]
-                 end
-    status_code = response.code.to_i
-    mapped_status = [400, 401, 403, 404, 429].include?(status_code) ? status_code : 502
-    return [nil, "Gemini API error (#{status_code}): #{err_detail}", mapped_status]
+def extract_json_object(raw_text)
+  cleaned = raw_text.to_s.strip.sub(/\A```(?:json)?\s*/i, '').sub(/\s*```\z/, '')
+  return JSON.parse(cleaned)
+rescue JSON::ParserError
+  first_brace = cleaned.index('{')
+  last_brace = cleaned.rindex('}')
+  if first_brace && last_brace && last_brace > first_brace
+    return JSON.parse(cleaned[first_brace..last_brace])
   end
-
-  unless parsed.is_a?(Hash)
-    return [nil, 'Gemini API returned non-JSON response.', 502]
-  end
-
-  [parsed, nil, 200]
-rescue Net::OpenTimeout, Net::ReadTimeout => e
-  [nil, "Gemini API request timed out: #{e.message}", 504]
-rescue StandardError => e
-  [nil, "Gemini API request failed: #{e.message}", 502]
+  raise
 end
 
 def extract_text_from_interaction(interaction)
@@ -339,9 +374,11 @@ server.mount_proc '/api/expand' do |req, res|
     #{char_context}
 
     Requirements:
+    - First define a concise "environmentBible" locking down the exact location, architecture, surroundings (e.g. isolated house with no neighboring buildings, interior room layout, furniture), weather, lighting, and color palette that MUST remain visually identical across every frame.
     - Create exactly #{frame_count} sequential, cinematic storyboard frames that tell this scene clearly from establishing beat to climax/resolution.
+    - Keep spatial and environment continuity strictly consistent with the environmentBible across every frame.
     - Vary shot sizes (EWS, WS, MLS, MS, MCU, CU, ECU, OTS, POV, INSERT), angles, and camera movements like a real director.
-    - For each frame, write a rich, concrete "imagePrompt" suitable for an AI image generator. Include framing, composition, lighting, environment details, mood, visual style, and character visual details when characters are present.
+    - For each frame, write a rich, concrete "action" describing exact staging, character positions/orientation, and visual beats, and a matching "imagePrompt" suitable for an AI image generator.
     - Return ONLY valid JSON matching the requested schema.
   PROMPT
 
@@ -359,6 +396,7 @@ server.mount_proc '/api/expand' do |req, res|
           projectTitle: { type: 'string' },
           sceneSlug: { type: 'string' },
           expandedSummary: { type: 'string' },
+          environmentBible: { type: 'string' },
           frames: {
             type: 'array',
             items: {
@@ -378,7 +416,7 @@ server.mount_proc '/api/expand' do |req, res|
             }
           }
         },
-        required: %w[projectTitle sceneSlug expandedSummary frames]
+        required: %w[projectTitle sceneSlug expandedSummary environmentBible frames]
       }
     },
     store: false
@@ -389,10 +427,9 @@ server.mount_proc '/api/expand' do |req, res|
 
   usage = extract_usage(interaction, text_model, is_image_request: false)
   raw_text = extract_text_from_interaction(interaction)
-  cleaned = raw_text.strip.sub(/\A```(?:json)?\s*/i, '').sub(/\s*```\z/, '')
 
   begin
-    parsed = JSON.parse(cleaned)
+    parsed = extract_json_object(raw_text)
     parsed['model'] = text_model
     parsed['usage'] = usage
     json_response(res, 200, parsed)
@@ -491,10 +528,18 @@ server.mount_proc '/api/generate-image' do |req, res|
   ref_images.each_with_index do |ref, idx|
     data_url = ref.is_a?(Hash) ? ref['dataUrl'] : ref
     img_part = parse_image_input(data_url)
-    if img_part
-      input_parts << img_part
-      attached_refs << (ref.is_a?(Hash) ? (ref['name'] || "ref_#{idx}") : "ref_#{idx}")
-    end
+    next unless img_part
+
+    ref_name = ref.is_a?(Hash) ? (ref['name'] || "ref_#{idx}") : "ref_#{idx}"
+    ref_role = ref.is_a?(Hash) ? ref['role'].to_s : 'character'
+    label = if ref_role == 'continuity'
+              "Location & lighting continuity reference (#{ref_name}): keep the exact same architecture, surroundings, weather, and color palette from this reference, but strictly follow THIS frame's new camera angle, shot size, character orientation, and any revision instructions — do NOT copy old character poses or unwanted figures."
+            else
+              "Character appearance reference for #{ref_name} (match face, hair, and wardrobe while strictly obeying the frame's new pose, direction, and composition):"
+            end
+    input_parts << { type: 'text', text: label }
+    input_parts << img_part
+    attached_refs << ref_name
   end
 
   payload = {
