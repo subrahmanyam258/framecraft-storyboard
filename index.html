@@ -68,9 +68,9 @@
         <span>Export PDF</span>
       </button>
 
-      <button id="btnApiSettings" class="btn btn-ghost api-status-btn" title="Configure Gemini CLI API Key & Model">
+      <button id="btnApiSettings" class="btn btn-ghost api-status-btn" title="Configure Gemini API Key & Model">
         <span id="apiStatusDot" class="status-dot warn"></span>
-        <span>Gemini CLI</span>
+        <span>Gemini API</span>
       </button>
 
       <div class="dropdown">
@@ -295,22 +295,22 @@
     <div class="modal api-modal">
       <div class="modal-header">
         <div>
-          <h2 id="apiModalTitle">Gemini CLI Configuration</h2>
-          <p class="modal-subtitle">FrameCraft calls your local <code>gemini-api</code> CLI for scene expansion and image generation.</p>
+          <h2 id="apiModalTitle">Gemini API Configuration</h2>
+          <p class="modal-subtitle">FrameCraft calls the Gemini REST API directly from its server for scene expansion, frame explanations, and image generation.</p>
         </div>
         <button id="btnCloseApiModal" class="btn-icon" aria-label="Close">✕</button>
       </div>
 
       <div class="script-body">
-        <div id="cliStatusBox" class="cli-status-box">Checking local server &amp; gemini-api CLI...</div>
+        <div id="cliStatusBox" class="cli-status-box">Checking FrameCraft server &amp; Gemini API key...</div>
 
         <label class="field-stack">
-          <span>Gemini API Key (stored locally in your browser &amp; sent to local server)</span>
-          <input id="geminiApiKeyInput" type="password" placeholder="AIza... (leave blank if already configured via gemini-api configure or GEMINI_API_KEY)" autocomplete="off" />
+          <span>Gemini API Key (stored locally in your browser &amp; sent to the FrameCraft server)</span>
+          <input id="geminiApiKeyInput" type="password" placeholder="AIza... (leave blank if GEMINI_API_KEY is already set on the server)" autocomplete="off" />
         </label>
 
         <label class="field-stack">
-          <span>Image Generation Model (<code>gemini-api image -m</code>)</span>
+          <span>Image Generation Model</span>
           <select id="geminiImageModelSelect" class="control-select">
             <option value="gemini-nano-banana-3">gemini-nano-banana-3 (Recommended, highest quality)</option>
             <option value="gemini-nano-banana-2.1">gemini-nano-banana-2.1 (Fast &amp; consistent)</option>
@@ -320,7 +320,7 @@
         </label>
 
         <label class="field-stack">
-          <span>Text Model for Frame Explanations &amp; Scene Expansion (<code>gemini-api generate -m</code>)</span>
+          <span>Text Model for Frame Explanations &amp; Scene Expansion</span>
           <select id="geminiTextModelSelect" class="control-select">
             <option value="gemini-4-hydrogen">gemini-4-hydrogen (Recommended, fast &amp; strong multilingual)</option>
             <option value="gemini-4-neon">gemini-4-neon (Frontier intelligence)</option>
