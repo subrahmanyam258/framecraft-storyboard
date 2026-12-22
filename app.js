@@ -608,21 +608,22 @@
       cliStatus = { cliAvailable: false, authenticated: false, authSource: 'offline' };
     }
 
+    const serverOk = Boolean(cliStatus.apiReady || cliStatus.cliAvailable);
     el.apiStatusDot.className = 'status-dot ' + (
-      cliStatus.cliAvailable && cliStatus.authenticated
+      serverOk && cliStatus.authenticated
         ? 'ok'
-        : (cliStatus.cliAvailable ? 'warn' : 'err')
+        : (serverOk ? 'warn' : 'err')
     );
 
-    if (cliStatus.cliAvailable && cliStatus.authenticated) {
+    if (serverOk && cliStatus.authenticated) {
       el.cliStatusBox.className = 'cli-status-box ok';
-      el.cliStatusBox.textContent = `✓ gemini-api CLI ready (${cliStatus.cliPath}) • Auth: ${cliStatus.authSource}`;
-    } else if (cliStatus.cliAvailable) {
+      el.cliStatusBox.textContent = `✓ Gemini REST API ready • Auth: ${cliStatus.authSource}`;
+    } else if (serverOk) {
       el.cliStatusBox.className = 'cli-status-box warn';
-      el.cliStatusBox.textContent = `⚠ gemini-api CLI found (${cliStatus.cliPath}), but no API key is configured yet. Paste your Gemini API key below.`;
+      el.cliStatusBox.textContent = `⚠ Server ready, but no Gemini API key is configured yet. Paste your Gemini API key below.`;
     } else {
       el.cliStatusBox.className = 'cli-status-box';
-      el.cliStatusBox.textContent = `✕ Local server not reachable or gemini-api CLI missing. Run: ruby server.rb`;
+      el.cliStatusBox.textContent = `✕ FrameCraft server not reachable. Start it with: ruby server.rb`;
     }
   }
 
@@ -773,7 +774,7 @@
           ${shot.isGenerating
             ? `<div class="shot-generating-overlay">
                 <div class="spinner"></div>
-                <span>Generating via gemini-api...</span>
+                <span>Generating via Gemini API...</span>
               </div>`
             : `<div class="shot-frame-overlay">
                 <button class="frame-pill-btn primary" data-action="generate-frame">✨ Generate</button>
@@ -1591,7 +1592,7 @@
     localStorage.setItem(TEXT_MODEL_STORAGE, el.geminiTextModelSelect.value);
     await checkCliStatus();
     closeApiModal();
-    showToast('Gemini CLI settings saved');
+    showToast('Gemini API settings saved');
   });
 
   // =========================================================================

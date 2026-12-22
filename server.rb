@@ -2,57 +2,40 @@
 # frozen_string_literal: true
 
 # ==============================================================================
-# FrameCraft Local Studio Server (server.rb)
-# Uses macOS built-in Ruby (WEBrick) + gemini-api CLI for:
+# FrameCraft Studio Server (server.rb)
+# Uses Ruby WEBrick + direct Gemini Interactions REST API (Net::HTTP) — no CLI:
 #   - POST /api/expand             (Expand vague scene idea -> structured frames)
-#   - POST /api/generate-image     (Generate storyboard frame via gemini-api image)
+#   - POST /api/explain-frame      (Generate frame explanation in English/Tinglish/Telugu)
+#   - POST /api/generate-image     (Generate storyboard frame via Gemini image model)
 #   - POST /api/generate-character (Generate character reference portrait)
-#   - GET  /api/status             (Check gemini-api CLI & auth status)
+#   - GET  /api/status             (Check server & Gemini API key status)
 #   - Static file serving for index.html, styles.css, app.js, and /generated/*
 # ==============================================================================
 
 require 'webrick'
 require 'json'
-require 'open3'
+require 'net/http'
+require 'uri'
 require 'base64'
 require 'fileutils'
 require 'securerandom'
-require 'tmpdir'
 
 PORT = (ENV['PORT'] || 8765).to_i
 BIND_ADDRESS = ENV['BIND_ADDRESS'] || '0.0.0.0'
 ROOT_DIR = File.expand_path(__dir__)
 GENERATED_DIR = File.join(ROOT_DIR, 'generated')
+GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions'
+
 FileUtils.mkdir_p(GENERATED_DIR)
 
-def find_gemini_cli
-  candidates = [
-    ENV['GEMINI_API_BIN'],
-    File.expand_path('~/.local/bin/gemini-api'),
-    '/usr/local/bin/gemini-api',
-    '/opt/homebrew/bin/gemini-api',
-    'gemini-api'
-  ].compact
+def resolve_api_key(req)
+  header_key = req['X-Gemini-Api-Key'].to_s.strip
+  return [header_key, 'ui-key'] unless header_key.empty?
 
-  candidates.each do |path|
-    return path if File.executable?(path)
-  end
+  env_key = ENV['GEMINI_API_KEY'].to_s.strip
+  return [env_key, 'env'] unless env_key.empty?
 
-  which_out, status = Open3.capture2('which', 'gemini-api')
-  return which_out.strip if status.success? && !which_out.strip.empty?
-
-  nil
-end
-
-GEMINI_BIN = find_gemini_cli
-
-def build_env(api_key)
-  env = {}
-  env['PATH'] = "#{File.expand_path('~/.local/bin')}:/opt/homebrew/bin:/usr/local/bin:#{ENV['PATH']}"
-  if api_key && !api_key.strip.empty?
-    env['GEMINI_API_KEY'] = api_key.strip
-  end
-  env
+  [nil, 'none']
 end
 
 def map_aspect_ratio(ratio_str)
@@ -67,27 +50,151 @@ def map_aspect_ratio(ratio_str)
   end
 end
 
-def write_data_url_to_temp(data_url, dir, prefix)
-  return nil unless data_url.is_a?(String) && data_url.start_with?('data:image/')
+def parse_image_input(image_ref)
+  return nil unless image_ref.is_a?(String) && !image_ref.strip.empty?
 
-  match = data_url.match(%r{\Adata:image/([a-zA-Z0-9+.-]+);base64,(.+)\z}m)
-  return nil unless match
+  if image_ref.start_with?('data:image/')
+    match = image_ref.match(%r{\Adata:(image/[a-zA-Z0-9+.-]+);base64,(.+)\z}m)
+    return nil unless match
 
-  ext = match[1].downcase
-  ext = 'jpg' if ext == 'jpeg'
-  ext = 'png' unless %w[png jpg webp].include?(ext)
+    return {
+      type: 'image',
+      mime_type: match[1].downcase,
+      data: match[2].gsub(/\s+/, '')
+    }
+  elsif image_ref.start_with?('/generated/')
+    candidate = File.join(GENERATED_DIR, File.basename(image_ref))
+    return nil unless File.exist?(candidate)
 
-  raw = Base64.decode64(match[2])
-  path = File.join(dir, "#{prefix}_#{SecureRandom.hex(4)}.#{ext}")
-  File.binwrite(path, raw)
-  path
+    ext = File.extname(candidate).downcase
+    mime = case ext
+           when '.png'  then 'image/png'
+           when '.webp' then 'image/webp'
+           else 'image/jpeg'
+           end
+    return {
+      type: 'image',
+      mime_type: mime,
+      data: Base64.strict_encode64(File.binread(candidate))
+    }
+  end
+
+  nil
+end
+
+def call_gemini_interactions(api_key, payload)
+  uri = URI.parse(GEMINI_INTERACTIONS_URL)
+  http = Net::HTTP.new(uri.host, uri.port)
+  http.use_ssl = true
+  http.open_timeout = 15
+  http.read_timeout = 180
+
+  request = Net::HTTP::Post.new(uri.request_uri)
+  request['Content-Type'] = 'application/json'
+  request['x-goog-api-key'] = api_key
+  request.body = JSON.generate(payload)
+
+  response = http.request(request)
+  parsed = begin
+    JSON.parse(response.body.to_s)
+  rescue JSON::ParserError
+    nil
+  end
+
+  unless response.is_a?(Net::HTTPSuccess)
+    err_detail = if parsed.is_a?(Hash)
+                   parsed.dig('error', 'message') || parsed['message'] || response.body.to_s[0, 500]
+                 else
+                   response.body.to_s[0, 500]
+                 end
+    status_code = response.code.to_i
+    mapped_status = [400, 401, 403, 404, 429].include?(status_code) ? status_code : 502
+    return [nil, "Gemini API error (#{status_code}): #{err_detail}", mapped_status]
+  end
+
+  unless parsed.is_a?(Hash)
+    return [nil, 'Gemini API returned non-JSON response.', 502]
+  end
+
+  [parsed, nil, 200]
+rescue Net::OpenTimeout, Net::ReadTimeout => e
+  [nil, "Gemini API request timed out: #{e.message}", 504]
+rescue StandardError => e
+  [nil, "Gemini API request failed: #{e.message}", 502]
+end
+
+def extract_text_from_interaction(interaction)
+  parts = []
+  if interaction['steps'].is_a?(Array)
+    interaction['steps'].each do |step|
+      next unless step['type'] == 'model_output' && step['content'].is_a?(Array)
+
+      step['content'].each do |block|
+        parts << block['text'] if block['type'] == 'text' && block['text']
+      end
+    end
+  end
+  parts.join('')
+end
+
+def extract_image_from_interaction(interaction)
+  last_image = nil
+  if interaction['steps'].is_a?(Array)
+    interaction['steps'].each do |step|
+      next unless step['type'] == 'model_output' && step['content'].is_a?(Array)
+
+      step['content'].each do |block|
+        if block['type'] == 'image' && block['data'].is_a?(String) && !block['data'].empty?
+          last_image = {
+            data: block['data'],
+            mime_type: block['mime_type'] || 'image/jpeg'
+          }
+        end
+      end
+    end
+  end
+  last_image
+end
+
+def save_generated_image(prefix, image_hash)
+  mime = image_hash[:mime_type].to_s.downcase
+  ext = case mime
+        when 'image/png'  then 'png'
+        when 'image/webp' then 'webp'
+        else 'jpg'
+        end
+  mime = 'image/jpeg' if ext == 'jpg' && mime.empty?
+
+  filename = "#{prefix}_#{Time.now.to_i}_#{SecureRandom.hex(4)}.#{ext}"
+  out_path = File.join(GENERATED_DIR, filename)
+  raw = Base64.decode64(image_hash[:data])
+  File.binwrite(out_path, raw)
+
+  b64 = Base64.strict_encode64(raw)
+  {
+    imageUrl: "/generated/#{filename}",
+    dataUrl: "data:#{mime};base64,#{b64}"
+  }
 end
 
 def json_response(res, status_code, payload)
   res.status = status_code
   res['Content-Type'] = 'application/json; charset=utf-8'
   res['Access-Control-Allow-Origin'] = '*'
+  res['Access-Control-Allow-Headers'] = 'Content-Type, X-Gemini-Api-Key'
+  res['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
   res.body = JSON.generate(payload)
+end
+
+def handle_options?(req, res)
+  return false unless req.request_method == 'OPTIONS'
+
+  res.status = 204
+  res['Access-Control-Allow-Origin'] = '*'
+  res['Access-Control-Allow-Headers'] = 'Content-Type, X-Gemini-Api-Key'
+  res['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
+  res.body = ''
+  true
 end
 
 def parse_json_body(req)
@@ -107,34 +214,35 @@ server = WEBrick::HTTPServer.new(
 # GET /api/status
 # ------------------------------------------------------------------------------
 server.mount_proc '/api/status' do |req, res|
-  api_key = req['X-Gemini-Api-Key']
-  cli_ok = !GEMINI_BIN.nil?
-  has_env_key = !(ENV['GEMINI_API_KEY'].to_s.strip.empty?)
-  has_header_key = !(api_key.to_s.strip.empty?)
+  next if handle_options?(req, res)
 
-  whoami_configured = false
-  if cli_ok && !has_env_key && !has_header_key
-    out, st = Open3.capture2e(build_env(nil), GEMINI_BIN, 'whoami', '--no-interactive')
-    whoami_configured = st.success? && !out.include?('[unset  ]')
-  end
+  api_key, auth_source = resolve_api_key(req)
 
   json_response(res, 200, {
-    cliAvailable: cli_ok,
-    cliPath: GEMINI_BIN,
-    authenticated: has_header_key || has_env_key || whoami_configured,
-    authSource: has_header_key ? 'ui-key' : (has_env_key ? 'env' : (whoami_configured ? 'cli-config' : 'none'))
+    apiReady: true,
+    cliAvailable: true,
+    mode: 'rest-api',
+    endpoint: GEMINI_INTERACTIONS_URL,
+    authenticated: !api_key.nil?,
+    authSource: auth_source
   })
 end
 
 # ------------------------------------------------------------------------------
-# POST /api/expand  (Expand vague scene idea using gemini-api generate)
+# POST /api/expand  (Expand vague scene idea via Gemini REST API)
 # ------------------------------------------------------------------------------
 server.mount_proc '/api/expand' do |req, res|
+  next if handle_options?(req, res)
   next json_response(res, 405, { error: 'Method not allowed' }) unless req.request_method == 'POST'
-  next json_response(res, 500, { error: 'gemini-api CLI not found on server' }) unless GEMINI_BIN
+
+  api_key, = resolve_api_key(req)
+  unless api_key
+    next json_response(res, 401, {
+      error: 'No Gemini API key configured. Paste your API key in Gemini API Settings or set GEMINI_API_KEY on the server.'
+    })
+  end
 
   body = parse_json_body(req)
-  api_key = req['X-Gemini-Api-Key']
   vague_input = body['vagueInput'].to_s.strip
   text_model = body['textModel'].to_s.strip
   text_model = 'gemini-4-hydrogen' if text_model.empty?
@@ -173,7 +281,11 @@ server.mount_proc '/api/expand' do |req, res|
     - Return ONLY valid JSON matching the requested schema.
   PROMPT
 
-  schema_body = {
+  payload = {
+    model: text_model,
+    input: [
+      { type: 'text', text: prompt }
+    ],
     response_format: {
       type: 'text',
       mime_type: 'application/json',
@@ -208,53 +320,20 @@ server.mount_proc '/api/expand' do |req, res|
     store: false
   }
 
-  Dir.mktmpdir('framecraft_expand_') do |tmpdir|
-    body_path = File.join(tmpdir, 'body.json')
-    File.write(body_path, JSON.generate(schema_body))
+  interaction, err_msg, status_code = call_gemini_interactions(api_key, payload)
+  next json_response(res, status_code, { error: err_msg }) if err_msg
 
-    cmd = [
-      GEMINI_BIN, 'generate',
-      prompt,
-      '-m', text_model,
-      '--stream=false',
-      '-o', 'json',
-      '--no-interactive',
-      '--body', "@#{body_path}"
-    ]
+  raw_text = extract_text_from_interaction(interaction)
+  cleaned = raw_text.strip.sub(/\A```(?:json)?\s*/i, '').sub(/\s*```\z/, '')
 
-    stdout, stderr, status = Open3.capture3(build_env(api_key), *cmd)
-
-    unless status.success?
-      err_msg = stderr.strip.empty? ? stdout.strip : stderr.strip
-      next json_response(res, 502, { error: "gemini-api generate failed: #{err_msg}" })
-    end
-
-    begin
-      outer = JSON.parse(stdout)
-      # Extract text from .steps[] model_output content
-      text_parts = []
-      if outer['steps'].is_a?(Array)
-        outer['steps'].each do |step|
-          next unless step['type'] == 'model_output' && step['content'].is_a?(Array)
-
-          step['content'].each do |c|
-            text_parts << c['text'] if c['type'] == 'text' && c['text']
-          end
-        end
-      end
-      raw_text = text_parts.join('')
-      raw_text = stdout if raw_text.strip.empty?
-
-      # Strip markdown code fences if present
-      cleaned = raw_text.strip.sub(/\A```(?:json)?\s*/i, '').sub(/\s*```\z/, '')
-      parsed = JSON.parse(cleaned)
-      json_response(res, 200, parsed)
-    rescue JSON::ParserError => e
-      json_response(res, 502, {
-        error: "Failed to parse Gemini JSON output: #{e.message}",
-        raw: stdout[0, 1500]
-      })
-    end
+  begin
+    parsed = JSON.parse(cleaned)
+    json_response(res, 200, parsed)
+  rescue JSON::ParserError => e
+    json_response(res, 502, {
+      error: "Failed to parse Gemini JSON output: #{e.message}",
+      raw: raw_text[0, 1500]
+    })
   end
 end
 
@@ -262,11 +341,17 @@ end
 # POST /api/explain-frame  (Generate frame explanation in English/Tinglish/Telugu)
 # ------------------------------------------------------------------------------
 server.mount_proc '/api/explain-frame' do |req, res|
+  next if handle_options?(req, res)
   next json_response(res, 405, { error: 'Method not allowed' }) unless req.request_method == 'POST'
-  next json_response(res, 500, { error: 'gemini-api CLI not found on server' }) unless GEMINI_BIN
+
+  api_key, = resolve_api_key(req)
+  unless api_key
+    next json_response(res, 401, {
+      error: 'No Gemini API key configured. Paste your API key in Gemini API Settings or set GEMINI_API_KEY on the server.'
+    })
+  end
 
   body = parse_json_body(req)
-  api_key = req['X-Gemini-Api-Key']
   prompt = body['prompt'].to_s.strip
   text_model = body['textModel'].to_s.strip
   text_model = 'gemini-4-hydrogen' if text_model.empty?
@@ -276,72 +361,45 @@ server.mount_proc '/api/explain-frame' do |req, res|
     next json_response(res, 400, { error: 'Explanation prompt is required.' })
   end
 
-  Dir.mktmpdir('framecraft_explain_') do |tmpdir|
-    cmd = [
-      GEMINI_BIN, 'generate',
-      prompt,
-      '-m', text_model,
-      '--stream=false',
-      '-o', 'json',
-      '--no-interactive'
-    ]
+  input_parts = [{ type: 'text', text: prompt }]
+  img_part = parse_image_input(frame_image)
+  input_parts << img_part if img_part
 
-    # If the frame already has a generated/uploaded image, attach it so the text model sees the actual frame!
-    if frame_image.is_a?(String) && !frame_image.empty?
-      img_path = nil
-      if frame_image.start_with?('data:image/')
-        img_path = write_data_url_to_temp(frame_image, tmpdir, 'frame_img')
-      elsif frame_image.start_with?('/generated/')
-        candidate = File.join(GENERATED_DIR, File.basename(frame_image))
-        img_path = candidate if File.exist?(candidate)
-      end
-      cmd << '-i' << img_path if img_path
-    end
+  payload = {
+    model: text_model,
+    input: input_parts,
+    store: false
+  }
 
-    stdout, stderr, status = Open3.capture3(build_env(api_key), *cmd)
+  interaction, err_msg, status_code = call_gemini_interactions(api_key, payload)
+  next json_response(res, status_code, { error: err_msg }) if err_msg
 
-    unless status.success?
-      err_msg = stderr.strip.empty? ? stdout.strip : stderr.strip
-      next json_response(res, 502, { error: "gemini-api generate failed: #{err_msg}" })
-    end
-
-    begin
-      outer = JSON.parse(stdout)
-      text_parts = []
-      if outer['steps'].is_a?(Array)
-        outer['steps'].each do |step|
-          next unless step['type'] == 'model_output' && step['content'].is_a?(Array)
-
-          step['content'].each do |c|
-            text_parts << c['text'] if c['type'] == 'text' && c['text']
-          end
-        end
-      end
-      explanation = text_parts.join('').strip
-      explanation = stdout.strip if explanation.empty?
-
-      json_response(res, 200, {
-        explanation: explanation,
-        model: text_model
-      })
-    rescue JSON::ParserError
-      json_response(res, 200, {
-        explanation: stdout.strip,
-        model: text_model
-      })
-    end
+  explanation = extract_text_from_interaction(interaction).strip
+  if explanation.empty?
+    next json_response(res, 502, { error: 'Gemini returned an empty explanation.' })
   end
+
+  json_response(res, 200, {
+    explanation: explanation,
+    model: text_model
+  })
 end
 
 # ------------------------------------------------------------------------------
-# POST /api/generate-image  (Generate storyboard frame using gemini-api image)
+# POST /api/generate-image  (Generate storyboard frame via Gemini REST API)
 # ------------------------------------------------------------------------------
 server.mount_proc '/api/generate-image' do |req, res|
+  next if handle_options?(req, res)
   next json_response(res, 405, { error: 'Method not allowed' }) unless req.request_method == 'POST'
-  next json_response(res, 500, { error: 'gemini-api CLI not found on server' }) unless GEMINI_BIN
+
+  api_key, = resolve_api_key(req)
+  unless api_key
+    next json_response(res, 401, {
+      error: 'No Gemini API key configured. Paste your API key in Gemini API Settings or set GEMINI_API_KEY on the server.'
+    })
+  end
 
   body = parse_json_body(req)
-  api_key = req['X-Gemini-Api-Key']
   prompt = body['prompt'].to_s.strip
   aspect_ratio = map_aspect_ratio(body['aspectRatio'])
   model = body['model'].to_s.strip
@@ -352,80 +410,70 @@ server.mount_proc '/api/generate-image' do |req, res|
     next json_response(res, 400, { error: 'Prompt is required to generate an image.' })
   end
 
-  Dir.mktmpdir('framecraft_img_') do |tmpdir|
-    cmd = [
-      GEMINI_BIN, 'image',
-      prompt,
-      '-m', model,
-      '--aspect-ratio', aspect_ratio,
-      '--output-mime-type', 'image/jpeg',
-      '--no-interactive',
-      '-o', 'json'
-    ]
+  input_parts = [{ type: 'text', text: prompt }]
+  attached_refs = []
 
-    attached_refs = []
-    ref_images.each_with_index do |ref, idx|
-      data_url = ref.is_a?(Hash) ? ref['dataUrl'] : ref
-      ref_path = write_data_url_to_temp(data_url, tmpdir, "char_ref_#{idx}")
-      if ref_path
-        cmd << '-i' << ref_path
-        attached_refs << (ref.is_a?(Hash) ? (ref['name'] || "ref_#{idx}") : "ref_#{idx}")
-      end
+  ref_images.each_with_index do |ref, idx|
+    data_url = ref.is_a?(Hash) ? ref['dataUrl'] : ref
+    img_part = parse_image_input(data_url)
+    if img_part
+      input_parts << img_part
+      attached_refs << (ref.is_a?(Hash) ? (ref['name'] || "ref_#{idx}") : "ref_#{idx}")
     end
-
-    filename = "frame_#{Time.now.to_i}_#{SecureRandom.hex(4)}.jpg"
-    out_path = File.join(GENERATED_DIR, filename)
-    cmd << '--out' << out_path
-
-    stdout, stderr, status = Open3.capture3(build_env(api_key), *cmd)
-
-    unless status.success?
-      err_msg = stderr.strip.empty? ? stdout.strip : stderr.strip
-      next json_response(res, 502, { error: "gemini-api image failed: #{err_msg}" })
-    end
-
-    result_path = out_path
-    begin
-      meta = JSON.parse(stdout)
-      result_path = meta['path'] if meta['path'] && File.exist?(meta['path'])
-    rescue JSON::ParserError
-      candidate = stdout.strip.lines.last&.strip
-      result_path = candidate if candidate && File.exist?(candidate)
-    end
-
-    unless File.exist?(result_path)
-      next json_response(res, 502, { error: 'Image file was not written by gemini-api CLI.', stdout: stdout })
-    end
-
-    rel_name = File.basename(result_path)
-    final_path = File.join(GENERATED_DIR, rel_name)
-    FileUtils.cp(result_path, final_path) unless File.expand_path(result_path) == File.expand_path(final_path)
-
-    mime = rel_name.end_with?('.png') ? 'image/png' : 'image/jpeg'
-    b64 = Base64.strict_encode64(File.binread(final_path))
-
-    json_response(res, 200, {
-      imageUrl: "/generated/#{rel_name}",
-      dataUrl: "data:#{mime};base64,#{b64}",
-      model: model,
-      aspectRatio: aspect_ratio,
-      attachedReferences: attached_refs
-    })
   end
+
+  payload = {
+    model: model,
+    input: input_parts,
+    response_format: {
+      type: 'image',
+      mime_type: 'image/jpeg',
+      aspect_ratio: aspect_ratio
+    },
+    store: false
+  }
+
+  interaction, err_msg, status_code = call_gemini_interactions(api_key, payload)
+  next json_response(res, status_code, { error: err_msg }) if err_msg
+
+  image_hash = extract_image_from_interaction(interaction)
+  unless image_hash
+    text_fallback = extract_text_from_interaction(interaction).strip
+    detail = text_fallback.empty? ? 'No image returned by Gemini API.' : "Gemini returned text instead of an image: #{text_fallback[0, 300]}"
+    next json_response(res, 502, { error: detail })
+  end
+
+  saved = save_generated_image('frame', image_hash)
+
+  json_response(res, 200, {
+    imageUrl: saved[:imageUrl],
+    dataUrl: saved[:dataUrl],
+    model: model,
+    aspectRatio: aspect_ratio,
+    attachedReferences: attached_refs
+  })
 end
 
 # ------------------------------------------------------------------------------
 # POST /api/generate-character  (Generate character reference portrait)
 # ------------------------------------------------------------------------------
 server.mount_proc '/api/generate-character' do |req, res|
+  next if handle_options?(req, res)
   next json_response(res, 405, { error: 'Method not allowed' }) unless req.request_method == 'POST'
-  next json_response(res, 500, { error: 'gemini-api CLI not found on server' }) unless GEMINI_BIN
+
+  api_key, = resolve_api_key(req)
+  unless api_key
+    next json_response(res, 401, {
+      error: 'No Gemini API key configured. Paste your API key in Gemini API Settings or set GEMINI_API_KEY on the server.'
+    })
+  end
 
   body = parse_json_body(req)
-  api_key = req['X-Gemini-Api-Key']
   name = body['name'].to_s.strip
   description = body['description'].to_s.strip
   style = body['visualStyle'].to_s.strip
+  model = body['model'].to_s.strip
+  model = 'gemini-nano-banana-3' if model.empty?
 
   if description.empty?
     next json_response(res, 400, { error: 'Character appearance description is required.' })
@@ -434,55 +482,39 @@ server.mount_proc '/api/generate-character' do |req, res|
   prompt = "Character reference sheet portrait of #{name.empty? ? 'film character' : name}: #{description}. " \
            "Clear front and 3/4 view, neutral studio lighting, crisp wardrobe and facial features for film storyboard consistency. #{style}"
 
-  filename = "char_#{Time.now.to_i}_#{SecureRandom.hex(4)}.jpg"
-  out_path = File.join(GENERATED_DIR, filename)
+  payload = {
+    model: model,
+    input: [
+      { type: 'text', text: prompt }
+    ],
+    response_format: {
+      type: 'image',
+      mime_type: 'image/jpeg',
+      aspect_ratio: '1:1'
+    },
+    store: false
+  }
 
-  cmd = [
-    GEMINI_BIN, 'image',
-    prompt,
-    '-m', 'gemini-nano-banana-3',
-    '--aspect-ratio', '1:1',
-    '--output-mime-type', 'image/jpeg',
-    '--out', out_path,
-    '--no-interactive',
-    '-o', 'json'
-  ]
+  interaction, err_msg, status_code = call_gemini_interactions(api_key, payload)
+  next json_response(res, status_code, { error: err_msg }) if err_msg
 
-  stdout, stderr, status = Open3.capture3(build_env(api_key), *cmd)
-
-  unless status.success?
-    err_msg = stderr.strip.empty? ? stdout.strip : stderr.strip
-    next json_response(res, 502, { error: "gemini-api image failed: #{err_msg}" })
+  image_hash = extract_image_from_interaction(interaction)
+  unless image_hash
+    next json_response(res, 502, { error: 'Character reference image was not returned by Gemini API.' })
   end
 
-  result_path = out_path
-  begin
-    meta = JSON.parse(stdout)
-    result_path = meta['path'] if meta['path'] && File.exist?(meta['path'])
-  rescue JSON::ParserError
-    # fallback to out_path
-  end
-
-  unless File.exist?(result_path)
-    next json_response(res, 502, { error: 'Character reference image was not generated.' })
-  end
-
-  rel_name = File.basename(result_path)
-  final_path = File.join(GENERATED_DIR, rel_name)
-  FileUtils.cp(result_path, final_path) unless File.expand_path(result_path) == File.expand_path(final_path)
-
-  mime = rel_name.end_with?('.png') ? 'image/png' : 'image/jpeg'
-  b64 = Base64.strict_encode64(File.binread(final_path))
+  saved = save_generated_image('char', image_hash)
 
   json_response(res, 200, {
-    imageUrl: "/generated/#{rel_name}",
-    dataUrl: "data:#{mime};base64,#{b64}"
+    imageUrl: saved[:imageUrl],
+    dataUrl: saved[:dataUrl]
   })
 end
 
 trap('INT') { server.shutdown }
 trap('TERM') { server.shutdown }
 
-puts "FrameCraft Storyboard Studio running at http://127.0.0.1:#{PORT}"
-puts "Using gemini-api CLI: #{GEMINI_BIN || 'NOT FOUND'}"
+puts "FrameCraft Storyboard Studio running at http://#{BIND_ADDRESS}:#{PORT}"
+puts "Mode: Direct Gemini Interactions REST API (#{GEMINI_INTERACTIONS_URL})"
+puts "Server GEMINI_API_KEY env: #{ENV['GEMINI_API_KEY'].to_s.strip.empty? ? 'not set (will use UI key)' : 'configured'}"
 server.start
